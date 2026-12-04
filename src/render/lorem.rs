@@ -1,6 +1,11 @@
-use rand::RngExt;
-use rand::prelude::IndexedRandom;
+//! Django's `lorem_ipsum` text. Random choices come from Python's `random`
+//! module through the same calls Django makes, in the same order, so
+//! `random.seed()` gives the text Django gives.
+
 use std::borrow::Cow;
+
+use pyo3::prelude::*;
+use pyo3::types::PyRange;
 
 static COMMON_P: &str = "Lorem ipsum dolor sit amet, consectetur adipisicing elit, sed do eiusmod \
 tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud \
@@ -215,74 +220,74 @@ pub static COMMON_WORDS: [&str; 19] = [
     "aliqua",
 ];
 
-#[expect(
-    clippy::missing_panics_doc,
-    reason = "a sentence always has at least three words"
-)]
-pub fn sentence() -> String {
-    let mut rng = rand::rng();
-    let num_sections = rng.random_range(1..=5);
+/// `random.randint(low, high)`.
+fn randint(random: &Bound<'_, PyModule>, low: usize, high: usize) -> PyResult<usize> {
+    random.call_method1("randint", (low, high))?.extract()
+}
+
+/// `random.sample(WORDS, count)`. Sampling the indexes draws the same random
+/// numbers: the choice depends only on the two lengths.
+fn sample_words(random: &Bound<'_, PyModule>, count: usize) -> PyResult<Vec<&'static str>> {
+    let indexes = PyRange::new(random.py(), 0, WORDS.len().cast_signed())?;
+    let sampled: Vec<usize> = random.call_method1("sample", (indexes, count))?.extract()?;
+    Ok(sampled.into_iter().map(|index| WORDS[index]).collect())
+}
+
+fn sentence(random: &Bound<'_, PyModule>) -> PyResult<String> {
+    let num_sections = randint(random, 1, 5)?;
     let mut sections = Vec::with_capacity(num_sections);
-
     for _ in 0..num_sections {
-        let num_words = rng.random_range(3..=12);
-        let selected_words: Vec<&str> = WORDS.sample(&mut rng, num_words).copied().collect();
-
-        sections.push(selected_words.join(" "));
+        let num_words = randint(random, 3, 12)?;
+        sections.push(sample_words(random, num_words)?.join(" "));
     }
-
-    let mut sentence = sections.join(", ");
-
-    let first = sentence
-        .chars()
-        .next()
-        .expect("A sentence should have at least one character");
-    let upper = first.to_uppercase();
-    let rest = &sentence[first.len_utf8()..];
-    sentence = format!("{upper}{rest}");
-
-    let punctuation = if rng.random_bool(0.5) { "?" } else { "." };
-    sentence.push_str(punctuation);
-
-    sentence
+    let joined = sections.join(", ");
+    let mut characters = joined.chars();
+    let mut sentence = String::with_capacity(joined.len() + 1);
+    if let Some(first) = characters.next() {
+        sentence.extend(first.to_uppercase());
+        sentence.push_str(characters.as_str());
+    }
+    let punctuation: String = random.call_method1("choice", ("?.",))?.extract()?;
+    sentence.push_str(&punctuation);
+    Ok(sentence)
 }
 
-pub fn paragraph() -> String {
-    let num_sentences = rand::rng().random_range(1..=4);
-    (0..num_sentences)
-        .map(|_| sentence())
-        .collect::<Vec<String>>()
-        .join(" ")
+fn paragraph(random: &Bound<'_, PyModule>) -> PyResult<String> {
+    let num_sentences = randint(random, 1, 4)?;
+    let mut sentences = Vec::with_capacity(num_sentences);
+    for _ in 0..num_sentences {
+        sentences.push(sentence(random)?);
+    }
+    Ok(sentences.join(" "))
 }
 
-pub fn paragraphs(count: usize, common: bool) -> Vec<Cow<'static, str>> {
-    let mut paras = Vec::with_capacity(count);
+pub fn paragraphs(py: Python<'_>, count: usize, common: bool) -> PyResult<Vec<Cow<'static, str>>> {
+    let random = py.import("random")?;
+    let mut paras = Vec::new();
     for i in 0..count {
         if common && i == 0 {
             paras.push(Cow::Borrowed(COMMON_P));
         } else {
-            paras.push(Cow::Owned(paragraph()));
+            paras.push(Cow::Owned(paragraph(&random)?));
         }
     }
-
-    paras
+    Ok(paras)
 }
 
-pub fn words(mut count: usize, common: bool) -> String {
+pub fn words(py: Python<'_>, mut count: usize, common: bool) -> PyResult<String> {
     if common && count <= COMMON_WORDS.len() {
-        return COMMON_WORDS[..count].join(" ");
+        return Ok(COMMON_WORDS[..count].join(" "));
     }
-    let mut rng = rand::rng();
-    let mut word_list: Vec<&str> = Vec::with_capacity(count);
+    let random = py.import("random")?;
+    let mut word_list: Vec<&str> = Vec::new();
     if common {
         word_list.extend(&COMMON_WORDS);
         count -= word_list.len();
     }
     while count > 0 {
         let take = count.min(WORDS.len());
-        let sampled = WORDS.sample(&mut rng, take);
-        word_list.extend(sampled.copied());
+        word_list.extend(sample_words(&random, take)?);
         count -= take;
     }
-    word_list.join(" ")
+    Ok(word_list.join(" "))
 }
