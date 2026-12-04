@@ -3,6 +3,10 @@ plain strings or ints, given to the string filters, `pluralize` and
 `stringformat` (#459). Rusty converts them itself, and each template renders
 what Django renders, or raises the same type of exception."""
 
+import datetime
+import uuid
+import zoneinfo
+from collections import OrderedDict
 from decimal import Decimal
 
 import pytest
@@ -154,4 +158,59 @@ def test_object_values_match_django(name, filter_text, shape):
     source = shape.replace("%s", filter_text)
     expected = outcome(engines["django"], source, VALUES[name]())
     actual = outcome(engines["rusty"], source, VALUES[name]())
+    assert actual == expected
+
+
+class Stamp(datetime.datetime):
+    def isoformat(self, *args, **kwargs):
+        return "stämp<"
+
+
+EAST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+
+JSON_VALUES = {
+    "datetime": datetime.datetime(2026, 12, 4, 10, 30, 5),
+    "datetime-micro": datetime.datetime(2026, 12, 4, 10, 30, 5, 123456),
+    "datetime-small-micro": datetime.datetime(2026, 12, 4, 10, 30, 5, 7),
+    "datetime-utc": datetime.datetime(2026, 12, 4, 10, 30, 5, tzinfo=datetime.UTC),
+    "datetime-utc-micro": datetime.datetime(
+        2026, 12, 4, 10, 30, 5, 999999, tzinfo=datetime.UTC
+    ),
+    "datetime-east": datetime.datetime(2026, 12, 4, 10, 30, 5, 250000, tzinfo=EAST),
+    "datetime-zone": datetime.datetime(
+        2026, 7, 4, 10, 30, tzinfo=zoneinfo.ZoneInfo("Europe/London")
+    ),
+    "datetime-subclass": Stamp(2026, 12, 4),
+    "date": datetime.date(2026, 12, 4),
+    "time": datetime.time(10, 30, 5),
+    "time-micro": datetime.time(10, 30, 5, 123456),
+    "time-aware": datetime.time(10, 30, tzinfo=datetime.UTC),
+    "timedelta": datetime.timedelta(days=1, seconds=5),
+    "decimal": Decimal("2.50"),
+    "decimal-nan": Decimal("NaN"),
+    "uuid": uuid.UUID("12345678-1234-5678-1234-567812345678"),
+    "lazy": lazystr("lazy <text> & é"),
+    "object": Named("text"),
+    "ordered": OrderedDict(a=datetime.date(2026, 1, 1)),
+    "set": {1},
+}
+
+JSON_SHAPES = {
+    "bare": lambda value: value,
+    "list": lambda value: [1, value, "<"],
+    "dict": lambda value: {"key": value, "other": [value]},
+    "tuple": lambda value: (value, None),
+}
+
+
+@pytest.mark.parametrize("shape", JSON_SHAPES)
+@pytest.mark.parametrize("name", JSON_VALUES)
+@pytest.mark.parametrize(
+    "source",
+    ["{{ value|json_script:'data' }}", "{{ value|json_script }}"],
+)
+def test_json_script_values_match_django(source, name, shape):
+    value = JSON_SHAPES[shape](JSON_VALUES[name])
+    expected = outcome(engines["django"], source, value)
+    actual = outcome(engines["rusty"], source, value)
     assert actual == expected
