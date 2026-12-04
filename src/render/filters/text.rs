@@ -1095,7 +1095,14 @@ fn urlize_text(
     let is_separator =
         |character: char| is_python_whitespace(character) || "<>\"'".contains(character);
     let mut output = String::with_capacity(text.len());
+    // Django's `local_cache`: a repeated word reuses its link, so its
+    // warning is given once.
     let mut links: HashMap<&str, String> = HashMap::new();
+    let warn = || -> PyResult<()> {
+        py.import("django_rusty_templates.deprecation")?
+            .call_method0("urlize_default_protocol")?;
+        Ok(())
+    };
     let mut urlizer = None;
     let mut rest = text;
     while !rest.is_empty() {
@@ -1130,9 +1137,21 @@ fn urlize_text(
                 .call1((text,))?
                 .extract()
         };
+        let mut default_protocol = false;
         if let Some(rules) = rules
-            && let Some(link) = handle_word(piece, safe, limit, autoescape, rules, &mut unescape)?
+            && let Some(link) = handle_word(
+                piece,
+                safe,
+                limit,
+                autoescape,
+                rules,
+                &mut unescape,
+                &mut default_protocol,
+            )?
         {
+            if default_protocol {
+                warn()?;
+            }
             output.push_str(&link);
             links.insert(piece, link);
             continue;

@@ -7,9 +7,11 @@
 //! - non-ASCII words (`\w`, `re.IGNORECASE` and IDN handling),
 //! - links whose remaining text has `[` or `]` (IPv6 hosts, `urlsplit`
 //!   errors, and email address literals), or whose `html.unescape`d text is
-//!   non-ASCII or has brackets, tabs or newlines,
-//! - on 6.0+, `www.` and bare-domain links while `URLIZE_ASSUME_HTTPS` is off,
-//!   so Django emits its `RemovedInDjango2028Warning`.
+//!   non-ASCII or has brackets, tabs or newlines.
+//!
+//! On 6.0+, a `www.` or bare-domain link made while `URLIZE_ASSUME_HTTPS` is
+//! off gets Django's deprecation warning. The link is built here and the
+//! caller is told to emit that warning.
 //!
 //! Words with `&` stay native: `html.unescape` is the one Python call, made
 //! through the `unescape` callback, and only for text containing `&`.
@@ -69,7 +71,9 @@ impl UrlizeRules {
 ///
 /// Called as `handle_word(word, safe_input=safe, trim_url_limit=limit,
 /// nofollow=True, autoescape=autoescape)`. Returns `None` to leave the word
-/// to Django. `unescape` is `html.unescape`.
+/// to Django. `unescape` is `html.unescape`. `default_protocol` is set when
+/// the link got `http://` because `URLIZE_ASSUME_HTTPS` is off, which Django
+/// warns about.
 pub fn handle_word(
     word: &str,
     safe: bool,
@@ -77,6 +81,7 @@ pub fn handle_word(
     autoescape: bool,
     rules: UrlizeRules,
     unescape: &mut impl FnMut(&str) -> PyResult<String>,
+    default_protocol: &mut bool,
 ) -> PyResult<Option<String>> {
     if !word.is_ascii() {
         return Ok(None);
@@ -95,18 +100,17 @@ pub fn handle_word(
         };
         smart_urlquote(&url)
     } else if middle.len() <= MAX_URL_LENGTH && is_simple_url_2(middle, rules) {
-        if rules.domain_validator && !rules.assume_https {
-            // Django warns here; let it.
-            return Ok(None);
-        }
         let Some(url) = unescaped_url(middle, unescape)? else {
             return Ok(None);
         };
-        let scheme = if rules.domain_validator {
+        // 5.2 always writes `http`. From 6.0 the setting chooses, and
+        // Django warns while it is off.
+        let scheme = if rules.domain_validator && rules.assume_https {
             "https"
         } else {
             "http"
         };
+        *default_protocol = rules.domain_validator && !rules.assume_https;
         smart_urlquote(&format!("{scheme}://{url}"))
     } else if !middle.contains(':') && is_email_simple(middle) {
         nofollow = false;
@@ -568,9 +572,17 @@ mod tests {
 
     #[test]
     fn test_handle_word() {
-        let link = handle_word("x@y.com", false, None, true, RULES_52, &mut no_entities)
-            .unwrap()
-            .unwrap();
+        let link = handle_word(
+            "x@y.com",
+            false,
+            None,
+            true,
+            RULES_52,
+            &mut no_entities,
+            &mut false,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(link, "<a href=\"mailto:x@y.com\">x@y.com</a>");
         let link = handle_word(
             "www.a.com",
@@ -579,6 +591,7 @@ mod tests {
             true,
             RULES_52,
             &mut no_entities,
+            &mut false,
         )
         .unwrap()
         .unwrap();
@@ -586,7 +599,15 @@ mod tests {
             link,
             "<a href=\"http://www.a.com\" rel=\"nofollow\">www.…</a>"
         );
-        let ascii_only = handle_word("été.com", false, None, true, RULES_52, &mut no_entities);
+        let ascii_only = handle_word(
+            "été.com",
+            false,
+            None,
+            true,
+            RULES_52,
+            &mut no_entities,
+            &mut false,
+        );
         assert_eq!(ascii_only.unwrap(), None);
     }
 }
