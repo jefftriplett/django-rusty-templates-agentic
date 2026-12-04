@@ -585,7 +585,11 @@ fn truncate_html(text: &str, mut mode: HtmlTruncation<'_>) -> Option<String> {
                         let data_length = data.chars().count();
                         *processed += data_length;
                         if *processed == *length && written + data_length == *total {
-                            output.push_str(data);
+                            // Escaped, as Django does since 5.2.18, 6.0.11
+                            // and 6.1.4. `data` has its character references
+                            // decoded, so `&lt;script&gt;` would otherwise
+                            // become a tag in output that is marked safe.
+                            append_escaped(data, &mut output);
                             true
                         } else if *remaining < data_length {
                             let end = data
