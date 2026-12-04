@@ -122,16 +122,21 @@ Custom filters run in Python and are called as Django calls them: `is_safe`, `ne
 
 **Ported, with fallbacks for unusual input.** Some built-in filters hand only that input to Django, where Python or Django behave differently between versions:
 
-* `urlize` and `urlizetrunc`: non-ASCII words, links with `[` or `]`, links whose HTML entities decode to non-ASCII text, and on Django 6.0+, `www.` and bare-domain links while `URLIZE_ASSUME_HTTPS` is off (so Django can warn).
-* `striptags`, `truncatechars_html` and `truncatewords_html`: HTML with entities, comments or loosely formed tags.
-* `json_script`: dates, decimals and lazy strings.
-* `stringformat`, `dictsort`, `unordered_list` and `floatformat`: unusual format specifiers, subclasses and generators.
-* The date formatter: time zones other than `datetime.timezone` and `ZoneInfo`.
+* `urlize` and `urlizetrunc`: non-ASCII words, links with `[` or `]`, and links whose HTML entities decode to non-ASCII text.
+* `truncatechars_html` and `truncatewords_html`: HTML with comments, `<script>`-like elements, a bare `<`, or `<` and `>` inside an attribute value; numeric references to control characters; and text ending in an unfinished `&` reference.
+* `striptags`: HTML with comments, `<script>`-like elements, loosely formed tags, or a reference without its `;`.
+* `json_script`: `timedelta`s, aware `time`s, subclasses of the JSON types and keys that aren't strings or ints.
+* `stringformat`: flags and conversions beyond `s d i x X o f F e E`, and values other than numbers, strings, `Decimal`s and objects printed with `%s`.
+* `floatformat`: values that aren't plain numbers or decimal strings, and precisions above 200.
+* `dictsort` and `dictsortreversed`: keys that start with `_` or are numbers. `unordered_list`: nested generators and list subclasses.
+* `date`, `time` and the date formatter: values that aren't `date`, `time` or `datetime` objects (an empty string and `None` are native), and time zones other than `datetime.timezone` and `ZoneInfo`.
 * Printing values (`{{ value }}`): `Decimal`s written with an exponent or that aren't finite, floats with an exponent, subclasses of `int`, `float`, `Decimal`, `date`, `time` and `datetime`, and dates inside a `{% localize %}` block.
 * `localize` and `unlocalize`: the same numbers, `str` subclasses, and `unlocalize` of dates.
 * `localtime`, `utc` and `timezone`: `datetime` subclasses and tzinfos without an offset.
-* The `humanize` filters: subclasses, `intcomma` with an argument, `intword` above 2⁵³, `naturaltime` more than a day away, and `naturalday` and `naturaltime` while a test has replaced the module's `datetime`.
+* The `humanize` filters: subclasses, `intcomma` with an argument, `intword` above 2⁵³, and `naturalday` and `naturaltime` while a test has replaced the module's `datetime`.
 * `language_name*` and `language_bidi`: codes that aren't plain strings, and codes `get_language_info` rejects.
+
+Missing variables, `None`, QuerySets, generators, model instances, lazy translations and `Decimal`s don't count as unusual: the filters that accept them handle them in Rust.
 
 The WebAssembly engine supports a smaller subset; see [its documentation](dtl-browser/README.md).
 
