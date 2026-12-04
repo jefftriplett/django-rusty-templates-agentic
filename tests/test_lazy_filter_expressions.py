@@ -255,3 +255,33 @@ def test_replaced_if_compiles_its_arguments_eagerly():
     rusty = compile_template(source, Engine(libraries=LIBRARIES))
     (condition,) = rusty.nodelist.get_nodes_by_type(IfNode)
     assert type(condition.conditions_nodelists[0][0].value) is FilterExpression
+
+
+def test_variables_stay_unparsed_after_compiling():
+    # From Django 6.1 the parser checks each variable for a `..` lookup,
+    # which must not parse the lazy ones (#455).
+    source = PREFIX + (
+        '{{ name|title }}{{ "a"|upper }}{{ _("b") }}{{ 5 }}{{ items.0 }}'
+        "{% for x in items %}{{ x|lower }}{% endfor %}"
+    )
+    rusty = compile_template(source, Engine(libraries=LIBRARIES))
+    expressions = [
+        node.filter_expression
+        for node in rusty.nodelist.get_nodes_by_type(VariableNode)
+    ]
+    assert len(expressions) == 6
+    assert not any(expression.is_parsed() for expression in expressions)
+    django = DjangoEngine(libraries=LIBRARIES).from_string(source)
+    context = {"name": "ada", "items": ["A", "B"]}
+    assert rusty.render(Context(context)) == django.render(Context(context))
+    # Rendering through Django's nodes parses them, with Django's answers.
+    expected = [
+        node.filter_expression
+        for node in django.nodelist.get_nodes_by_type(VariableNode)
+    ]
+    for lazy, eager in zip(expressions, expected, strict=True):
+        assert lazy.is_var == eager.is_var
+        assert lazy.is_parsed()
+        assert str(lazy.var) == str(eager.var)
+        resolved = lazy.resolve(Context(context), ignore_failures=True)
+        assert resolved == eager.resolve(Context(context), ignore_failures=True)

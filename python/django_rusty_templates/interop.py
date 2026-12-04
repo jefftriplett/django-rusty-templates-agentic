@@ -85,6 +85,14 @@ class LazyFilterExpression(FilterExpression):
         lookup.filters = STOCK_FILTERS
         FilterExpression.__init__(self, self.token, lookup)
 
+    def is_parsed(self):
+        try:
+            # Not `self.filters`, which would parse it.
+            object.__getattribute__(self, "filters")
+        except AttributeError:
+            return False
+        return True
+
 
 class CulpritNode:
     """The node Django's debug hook reports: a token in the full template."""
@@ -221,6 +229,8 @@ class NativeParser(Parser):
         self.lazy_expressions = []
         self.lazy_support = {}
         self.variable_token = None
+        # A lazy variable Django's parser has yet to check for `..`.
+        self.unchecked_variable = None
         # Lazy for/if arguments, by the tag's token.
         self.lazy_arguments = {}
 
@@ -253,6 +263,14 @@ class NativeParser(Parser):
             if lazy:
                 expression = LazyFilterExpression(token)
                 self.lazy_expressions.append(expression)
+                if variable is not None and _RANGE_SYNTAX:
+                    # From 6.1, Django's parser reads `is_var`, and `var` when
+                    # it is true, to warn about a `..` lookup. That would
+                    # parse every variable here. A lazy expression never has
+                    # `..`, so answer "no" until the parser has asked:
+                    # `extend_nodelist` takes the answer back.
+                    expression.is_var = False
+                    self.unchecked_variable = expression
                 if tag is not None:
                     self.lazy_arguments.setdefault(tag, []).append(expression)
                 return expression
@@ -443,6 +461,9 @@ class NativeParser(Parser):
         return self.native_leaf_cache[source]
 
     def extend_nodelist(self, nodelist, node, token):
+        unchecked, self.unchecked_variable = self.unchecked_variable, None
+        if unchecked is not None and not unchecked.is_parsed():
+            del unchecked.is_var
         # A compiler may consume a block or perform lookahead and push a token
         # back. The next remaining token identifies its actual consumed span.
         end = self.starts[self.tokens[-1]] if self.tokens else len(self.source)
