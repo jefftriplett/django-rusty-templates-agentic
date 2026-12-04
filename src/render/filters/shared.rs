@@ -67,3 +67,32 @@ pub(super) const RAW_TEXT_ELEMENTS: [&str; 10] = [
     "title",
     "xmp",
 ];
+
+/// A value that stands for "nothing", which several filters answer with
+/// fixed text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blank {
+    /// `None` from the context.
+    None,
+    /// An empty `str` or `SafeString`, or a missing variable, which a filter
+    /// receives as `""`.
+    Empty,
+}
+
+impl Blank {
+    pub fn of(variable: Option<&Content<'_, '_>>) -> Option<Self> {
+        match variable {
+            None => Some(Self::Empty),
+            Some(Content::String(text)) => text.as_raw().is_empty().then_some(Self::Empty),
+            Some(Content::Py(object)) if object.is_none() => Some(Self::None),
+            Some(Content::Py(object))
+                if object.is_exact_instance_of::<PyString>()
+                    || is_exact_safe_string(object).unwrap_or(false) =>
+            {
+                let empty = object.cast::<PyString>().ok()?.len().ok()? == 0;
+                empty.then_some(Self::Empty)
+            }
+            Some(_) => None,
+        }
+    }
+}

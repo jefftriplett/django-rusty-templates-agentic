@@ -1088,10 +1088,11 @@ pub fn format_date<'t, 'py>(
     context: &mut Context,
 ) -> PyResult<Content<'t, 'py>> {
     let py = django_filter.py();
-    let value = value.to_py(py);
-    if value.is_none() {
+    // `if value in (None, ""): return ""`.
+    if crate::render::filters::Blank::of(Some(&value)).is_some() {
         return Ok("".as_content());
     }
+    let value = value.to_py(py);
     let value = template_localtime(value, context.use_tz, &mut context.date_cache.borrow_mut())?;
     format_localtime(value, format, formatter, django_filter, context)
 }

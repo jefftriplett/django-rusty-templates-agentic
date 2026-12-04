@@ -27,7 +27,7 @@ pub(crate) use number::{
     python_float_str,
 };
 pub use number::{FileSizeStrings, FloatNumberFormats, NumberOptions};
-pub(crate) use shared::is_exact_safe_string;
+pub(crate) use shared::{Blank, is_exact_safe_string};
 pub use truncate::TruncationText;
 
 static MARK_FILTER_SAFE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();

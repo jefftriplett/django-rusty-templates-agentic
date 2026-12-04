@@ -30,11 +30,11 @@ use crate::filters::{HumanizeFilter, HumanizeKind};
 use crate::render::ResolveResult;
 use crate::render::dateformat::{Formatter, format_localtime, template_localtime};
 use crate::render::filters::{
-    DecimalNumber, NumberOptions, ResolveFilter, Rounded, SAFEDATA, Sign, decimal_text,
+    Blank, DecimalNumber, NumberOptions, ResolveFilter, Rounded, SAFEDATA, Sign, decimal_text,
     floatformat, integer_argument, is_exact_safe_string, number_format, python_float_repr,
 };
 use crate::render::timesince::{TimeSince, TimeStrings, UnitStrings, timesince};
-use crate::render::types::{Content, ContentString, Context};
+use crate::render::types::{AsBorrowedContent, Content, ContentString, Context};
 use dtl_lexer::types::TemplateString;
 
 const HUMANIZE: &str = "django.contrib.humanize.templatetags.humanize";
@@ -823,6 +823,22 @@ impl ResolveFilter for HumanizeFilter {
         context: &mut Context,
     ) -> ResolveResult<'t, 'py> {
         let series = context.django_series(py)?;
+        // Every filter here returns a value it can't convert as it is.
+        // `intcomma` returns its text: "None" or "".
+        if supported(series)
+            && (self.django.argument.is_none() || self.kind == HumanizeKind::Naturalday)
+            && let Some(blank) = Blank::of(variable.as_ref())
+        {
+            if self.kind == HumanizeKind::Naturalday {
+                // A missing argument raises, as it does for other values.
+                self.django.resolve_argument(py, template, context)?;
+            }
+            return Ok(Some(match (self.kind, blank, variable) {
+                (HumanizeKind::Intcomma, Blank::None, _) => "None".as_content(),
+                (_, _, Some(value)) => value,
+                (_, _, None) => "".as_content(),
+            }));
+        }
         if self.kind == HumanizeKind::Naturalday {
             // The only one with an argument: resolve it once for both paths.
             let argument = self.django.resolve_argument(py, template, context)?;
