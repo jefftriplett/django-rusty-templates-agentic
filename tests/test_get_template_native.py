@@ -21,9 +21,11 @@ def no_python_lookup(monkeypatch):
 @pytest.mark.parametrize("name", ["basic.txt", "name_snippet.txt"])
 def test_plain_names_load_natively(name):
     backend = engines["rusty"]
+    expected = engines["django"].get_template(name).render({"name": "Lily"})
+    assert expected.strip()
     for _ in range(2):
-        assert backend.get_template(name).render({}) is not None
-        assert backend.engine.get_template(name) is not None
+        assert backend.get_template(name).render({"name": "Lily"}) == expected
+        assert backend.engine.get_template(name).origin.template_name == name
 
 
 @pytest.mark.usefixtures("no_python_lookup")
