@@ -11,7 +11,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 
 use super::python::ResolvedArgument;
-use super::shared::is_exact_safe_string;
+use super::shared::{Blank, is_exact_safe_string};
 use super::{ResolveFilter, SAFEDATA, integer_argument};
 use crate::error::AnnotatePyErr;
 use crate::filters::{
@@ -543,6 +543,24 @@ impl ResolveFilter for FloatFormatFilter {
         context: &mut Context,
     ) -> ResolveResult<'t, 'py> {
         let argument = self.django.resolve_argument(py, template, context)?;
+        // `Decimal("")` and `float(None)` both fail, so Django returns "".
+        // The filter is `is_safe`, so safe input gives a safe result.
+        if floatformat_argument(&argument).is_some() && Blank::of(variable.as_ref()).is_some() {
+            let safe = match &variable {
+                Some(Content::String(ContentString::HtmlSafe(_))) => true,
+                Some(Content::Py(value)) => value.is_instance(SAFEDATA.import(
+                    py,
+                    "django.utils.safestring",
+                    "SafeData",
+                )?)?,
+                _ => false,
+            };
+            return Ok(Some(Content::String(if safe {
+                ContentString::HtmlSafe(Cow::Borrowed(""))
+            } else {
+                ContentString::HtmlUnsafe(Cow::Borrowed(""))
+            })));
+        }
         if let Some((precision, options)) = floatformat_argument(&argument)
             && let Some(value) = &variable
             && let Some(formatted) = floatformat(value, precision, options, py, context)?
@@ -668,9 +686,14 @@ impl ResolveFilter for FilesizeformatFilter {
         template: TemplateString<'t>,
         context: &mut Context,
     ) -> ResolveResult<'t, 'py> {
-        // Django converts with `int()`; failures give "0 bytes", left to it.
+        // Django converts with `int()`, and a failure gives "0 bytes": `None`
+        // and "" are the common ones, and other failures are left to it.
         // Above 2⁵³, `bytes / unit` isn't exact.
-        let Some(bytes) = variable.as_ref().and_then(integer_argument) else {
+        let bytes = match Blank::of(variable.as_ref()) {
+            Some(_) => Some(0),
+            None => variable.as_ref().and_then(integer_argument),
+        };
+        let Some(bytes) = bytes else {
             return self.django.resolve(variable, py, template, context);
         };
         let size = bytes.unsigned_abs();

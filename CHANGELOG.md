@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+A loaded library that registers a built-in tag name such as `now` or `url` now replaces the built-in, `{% lorem ... random %}` follows `random.seed()`, and `wordcount` splits on U+001C to U+001F, all as in Django. ([#463](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/463))
+
+25 built-in filters no longer call Django's Python filter for missing variables and `None`, for QuerySets and generators, or for model instances, lazy translations and `Decimal`s. An `is_safe` string filter given safe data that isn't a string now marks its result safe, as Django does. ([#464](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/464))
+
 ## 2026.11.6
 
 Break the small module cycles that deslop-please reported, by moving shared filter helpers, date formatting and the translation catalog cache down a layer; behavior is unchanged. ([#446](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/446))
