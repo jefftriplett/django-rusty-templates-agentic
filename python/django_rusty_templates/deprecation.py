@@ -26,13 +26,13 @@ def urlize_default_protocol():
     warning = _urlize_warning
     if warning is None:
         return
-    module = vars(html)
+    # `module_globals` is left out: with it, every call looks the source line
+    # up through the module's loader, which takes far longer than the link.
     warnings.warn_explicit(
         warning.message,
         warning.category,
         warning.filename,
         warning.lineno,
         module=html.__name__,
-        registry=module.setdefault("__warningregistry__", {}),
-        module_globals=module,
+        registry=vars(html).setdefault("__warningregistry__", {}),
     )
