@@ -1458,6 +1458,7 @@ pub mod django_rusty_templates {
                 self.engine.clone(),
                 template_name.as_deref(),
             );
+            parser.source = crate::parse::Source::InteropRegion;
             for (start, end, node) in callbacks {
                 if start >= end
                     || end > source.len()

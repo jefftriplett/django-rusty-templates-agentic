@@ -8,6 +8,7 @@ use crate::parse::PyParseError;
 use crate::parse::PythonNode;
 use crate::parse::SimpleBlockTag;
 use crate::parse::SimpleTag;
+use crate::parse::Source;
 use crate::parse::Tag;
 use crate::parse::TagElement;
 use crate::parse::TokenTree;
@@ -106,6 +107,40 @@ const COMPILE_FUNC_CELLS: [&str; 9] = [
     "takes_context",
     "varargs",
     "varkw",
+];
+
+/// The built-in tags that start a node. A library that registers one of
+/// these names replaces the built-in, as in Django. End and branch names
+/// such as `endif` and `else` are matched by the block they close.
+const BUILTIN_TAGS: [&str; 28] = [
+    "autoescape",
+    "block",
+    "comment",
+    "csp_nonce_attr",
+    "csrf_token",
+    "cycle",
+    "debug",
+    "extends",
+    "filter",
+    "firstof",
+    "for",
+    "if",
+    "ifchanged",
+    "include",
+    "load",
+    "lorem",
+    "now",
+    "partial",
+    "partialdef",
+    "querystring",
+    "regroup",
+    "resetcycle",
+    "spaceless",
+    "templatetag",
+    "url",
+    "verbatim",
+    "widthratio",
+    "with",
 ];
 
 impl<'py> Parser<'_, 'py> {
@@ -487,12 +522,12 @@ impl<'py> Parser<'_, 'py> {
         }
         // End markers are recognized even without a matching opening tag. Reading
         // their names does not validate or compile the tag's callable.
+        let mut helper = false;
         if let Ok(code) = tag.getattr("__code__") {
             let names: Vec<String> = code.getattr("co_freevars")?.extract()?;
-            if code.getattr("co_name")?.extract::<String>()? == "compile_func"
-                && names.iter().any(|name| name == "func")
-                && let Some(index) = names.iter().position(|name| name == "end_name")
-            {
+            helper = code.getattr("co_name")?.extract::<String>()? == "compile_func"
+                && names.iter().any(|name| name == "func");
+            if helper && let Some(index) = names.iter().position(|name| name == "end_name") {
                 let end_name: String = tag
                     .getattr("__closure__")?
                     .get_item(index)?
@@ -502,9 +537,34 @@ impl<'py> Parser<'_, 'py> {
                     .insert(end_name, TagContext::EndSimpleBlock);
             }
         }
+        // In a region, Django's parser has run the compile function. A node
+        // from any other than Django's `simple_tag` helpers is only left to
+        // the region when it is the built-in's own node type.
+        if BUILTIN_TAGS.contains(&name)
+            && (helper || self.source == Source::Template)
+            && !self.is_django_builtin(name, &tag)?
+        {
+            self.replaced_builtins.insert(name.to_string());
+        }
         self.external_tags
             .insert(name.to_string(), TagContext::Unloaded(tag));
         Ok(())
+    }
+
+    /// Whether `tag` is the compile function Django itself registers as the
+    /// built-in tag `name`, which a library may register again.
+    fn is_django_builtin(&self, name: &str, tag: &Bound<'py, PyAny>) -> PyResult<bool> {
+        for module in ["django.template.defaulttags", "django.template.loader_tags"] {
+            let tags = self
+                .py
+                .import(module)?
+                .getattr("register")?
+                .getattr("tags")?;
+            if let Ok(builtin) = tags.get_item(name) {
+                return Ok(builtin.is(tag));
+            }
+        }
+        Ok(false)
     }
 
     #[allow(clippy::too_many_lines)]

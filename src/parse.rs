@@ -260,6 +260,16 @@ impl EndTag {
 
 type BuiltinFilterCache = [Option<Gc<Py<PyAny>>>; BuiltinFilter::COUNT];
 
+/// What a [`Parser`] is compiling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// A whole template.
+    Template,
+    /// A region of a template Django's parser has already compiled, which
+    /// decided what each tag is.
+    InteropRegion,
+}
+
 pub struct Parser<'t, 'py> {
     py: Python<'py>,
     template: TemplateString<'t>,
@@ -267,6 +277,9 @@ pub struct Parser<'t, 'py> {
     engine: Gc<Engine>,
     origin: Option<&'t str>,
     external_tags: HashMap<String, TagContext<'py>>,
+    /// Built-in tag names that a loaded library registered its own tag
+    /// under. Django lets the later registration win.
+    replaced_builtins: HashSet<String>,
     external_filters: HashMap<String, Bound<'py, PyAny>>,
     builtin_filters: RefCell<Option<Box<BuiltinFilterCache>>>,
     forloop_depth: usize,
@@ -279,6 +292,7 @@ pub struct Parser<'t, 'py> {
     pub warning_origin: Option<String>,
     pub emit_warnings: bool,
     pub inspect_only: bool,
+    pub source: Source,
     pub python_nodes: HashMap<usize, (usize, PythonNode)>,
     skip_until: usize,
     pub compiler_parser: Option<Py<PyAny>>,
@@ -303,6 +317,7 @@ impl<'t, 'py> Parser<'t, 'py> {
             engine,
             origin,
             external_tags: HashMap::new(),
+            replaced_builtins: HashSet::new(),
             external_filters: HashMap::new(),
             builtin_filters: RefCell::new(None),
             forloop_depth: 0,
@@ -315,6 +330,7 @@ impl<'t, 'py> Parser<'t, 'py> {
             warning_origin: origin.map(str::to_string),
             emit_warnings: true,
             inspect_only: false,
+            source: Source::Template,
             python_nodes: HashMap::new(),
             skip_until: 0,
             compiler_parser: None,
@@ -340,6 +356,7 @@ impl<'t, 'py> Parser<'t, 'py> {
             engine,
             origin: None,
             external_tags: HashMap::new(),
+            replaced_builtins: HashSet::new(),
             external_filters,
             builtin_filters: RefCell::new(None),
             forloop_depth: 0,
@@ -352,6 +369,7 @@ impl<'t, 'py> Parser<'t, 'py> {
             warning_origin: None,
             emit_warnings: true,
             inspect_only: false,
+            source: Source::Template,
             python_nodes: HashMap::new(),
             skip_until: 0,
             compiler_parser: None,
@@ -728,7 +746,11 @@ impl<'t, 'py> Parser<'t, 'py> {
         self.last_tag = Some(at);
         let tag = lex_tag(tag, at.0 + START_TAG_LEN).map_err(ParseError::from)?;
 
-        Ok(match tag.content(self.template) {
+        let name = tag.content(self.template);
+        if self.replaced_builtins.contains(name) {
+            return self.parse_external_tag(name, at, tag.parts);
+        }
+        Ok(match name {
             "block" => Either::Left(self.parse_block(at, tag.parts)?),
             "extends" => Either::Left(self.parse_extends(at, tag.parts)?),
             "endblock" => Either::Right(EndTag {
@@ -892,81 +914,100 @@ impl<'t, 'py> Parser<'t, 'py> {
                 lex_templatetag(self.template, tag.parts).map_err(ParseError::from)?,
             ))),
             "cycle" => Either::Left(TokenTree::tag(Tag::Cycle(self.parse_cycle(tag.parts)?))),
-            tag_name => {
-                if let Some(TagContext::Unloaded(tag)) = self.external_tags.get(tag_name).cloned() {
-                    self.load_tag(at, tag_name, &tag)?;
-                }
-                match self.external_tags.get(tag_name) {
-                    Some(TagContext::Opaque(compiler)) => {
-                        let compiler = compiler.clone();
-                        Either::Left(self.parse_opaque(at, &compiler)?)
-                    }
-                    Some(TagContext::Stock(kind)) => {
-                        let kind = *kind;
-                        Either::Left(self.parse_stock(at, tag_name, kind, tag.parts)?)
-                    }
-                    Some(TagContext::Simple(context)) => {
-                        Either::Left(self.parse_simple_tag(context, at, tag.parts)?)
-                    }
-                    Some(TagContext::Inclusion { context, filename }) => {
-                        let Some(Tag::SimpleTag(call)) =
-                            self.parse_simple_tag(context, at, tag.parts)?.into_tag()
-                        else {
-                            unreachable!("helper parser returns a simple tag")
-                        };
-                        if call.target_var.is_some() {
-                            return Err(crate::template::django_rusty_templates::TemplateSyntaxError::new_err(format!("'{tag_name}' received too many positional arguments")).into());
-                        }
-                        Either::Left(TokenTree::tag(Tag::InclusionTag(InclusionTag {
-                            id: CycleId(NEXT_CYCLE_ID.fetch_add(1, Ordering::Relaxed)),
-                            call,
-                            filename: Gc::new(filename.clone().unbind()),
-                            engine: self.engine.clone(),
-                            admin_template: None,
-                        })))
-                    }
-                    Some(TagContext::AdminInclusion {
-                        context,
-                        template_name,
-                    }) => {
-                        let template_name = *template_name;
-                        let Some(Tag::SimpleTag(call)) =
-                            self.parse_simple_tag(context, at, tag.parts)?.into_tag()
-                        else {
-                            unreachable!("helper parser returns a simple tag")
-                        };
-                        // Django's `parse_bits` has no `as` form, so the
-                        // target counts as extra positional arguments.
-                        if call.target_var.is_some() {
-                            return Err(crate::template::django_rusty_templates::TemplateSyntaxError::new_err(format!("'{tag_name}' received too many positional arguments")).into());
-                        }
-                        Either::Left(TokenTree::tag(Tag::InclusionTag(InclusionTag {
-                            id: CycleId(NEXT_CYCLE_ID.fetch_add(1, Ordering::Relaxed)),
-                            call,
-                            filename: Gc::new(self.py.None()),
-                            engine: self.engine.clone(),
-                            admin_template: Some(template_name),
-                        })))
-                    }
-                    Some(TagContext::SimpleBlock {
-                        context,
-                        end_tag_name,
-                    }) => Either::Left(self.parse_simple_block_tag(
-                        context.clone(),
-                        tag_name.to_string(),
-                        end_tag_name.clone(),
-                        at,
-                        tag.parts,
-                    )?),
-                    Some(TagContext::EndSimpleBlock) => Either::Right(EndTag {
-                        end: EndTagType::Custom(tag_name.to_string()),
-                        at,
-                        parts: None,
-                    }),
-                    Some(TagContext::Unloaded(_)) => unreachable!("tag was loaded above"),
-                    None => return Err(Unimplemented::Tag(tag_name.to_string()).into()),
-                }
+            tag_name => return self.parse_external_tag(tag_name, at, tag.parts),
+        })
+    }
+
+    /// A tag that a `{% load %}`ed library or a custom builtin library
+    /// registered.
+    fn parse_external_tag(
+        &mut self,
+        tag_name: &str,
+        at: At,
+        parts: TagParts,
+    ) -> Result<Either<TokenTree, EndTag>, PyParseError> {
+        if let Some(TagContext::Unloaded(tag)) = self.external_tags.get(tag_name).cloned() {
+            self.load_tag(at, tag_name, &tag)?;
+        }
+        Ok(match self.external_tags.get(tag_name) {
+            Some(TagContext::Opaque(compiler)) => {
+                let compiler = compiler.clone();
+                Either::Left(self.parse_opaque(at, &compiler)?)
             }
+            Some(TagContext::Stock(kind)) => {
+                let kind = *kind;
+                Either::Left(self.parse_stock(at, tag_name, kind, parts)?)
+            }
+            Some(TagContext::Simple(context)) => {
+                Either::Left(self.parse_simple_tag(context, at, parts)?)
+            }
+            Some(TagContext::Inclusion { context, filename }) => {
+                let Some(Tag::SimpleTag(call)) =
+                    self.parse_simple_tag(context, at, parts)?.into_tag()
+                else {
+                    unreachable!("helper parser returns a simple tag")
+                };
+                if call.target_var.is_some() {
+                    return Err(
+                        crate::template::django_rusty_templates::TemplateSyntaxError::new_err(
+                            format!("'{tag_name}' received too many positional arguments"),
+                        )
+                        .into(),
+                    );
+                }
+                Either::Left(TokenTree::tag(Tag::InclusionTag(InclusionTag {
+                    id: CycleId(NEXT_CYCLE_ID.fetch_add(1, Ordering::Relaxed)),
+                    call,
+                    filename: Gc::new(filename.clone().unbind()),
+                    engine: self.engine.clone(),
+                    admin_template: None,
+                })))
+            }
+            Some(TagContext::AdminInclusion {
+                context,
+                template_name,
+            }) => {
+                let template_name = *template_name;
+                let Some(Tag::SimpleTag(call)) =
+                    self.parse_simple_tag(context, at, parts)?.into_tag()
+                else {
+                    unreachable!("helper parser returns a simple tag")
+                };
+                // Django's `parse_bits` has no `as` form, so the
+                // target counts as extra positional arguments.
+                if call.target_var.is_some() {
+                    return Err(
+                        crate::template::django_rusty_templates::TemplateSyntaxError::new_err(
+                            format!("'{tag_name}' received too many positional arguments"),
+                        )
+                        .into(),
+                    );
+                }
+                Either::Left(TokenTree::tag(Tag::InclusionTag(InclusionTag {
+                    id: CycleId(NEXT_CYCLE_ID.fetch_add(1, Ordering::Relaxed)),
+                    call,
+                    filename: Gc::new(self.py.None()),
+                    engine: self.engine.clone(),
+                    admin_template: Some(template_name),
+                })))
+            }
+            Some(TagContext::SimpleBlock {
+                context,
+                end_tag_name,
+            }) => Either::Left(self.parse_simple_block_tag(
+                context.clone(),
+                tag_name.to_string(),
+                end_tag_name.clone(),
+                at,
+                parts,
+            )?),
+            Some(TagContext::EndSimpleBlock) => Either::Right(EndTag {
+                end: EndTagType::Custom(tag_name.to_string()),
+                at,
+                parts: None,
+            }),
+            Some(TagContext::Unloaded(_)) => unreachable!("tag was loaded above"),
+            None => return Err(Unimplemented::Tag(tag_name.to_string()).into()),
         })
     }
 }

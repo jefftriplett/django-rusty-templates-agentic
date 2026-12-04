@@ -2377,14 +2377,14 @@ impl Render for Lorem {
                     (val, false) if val < 0 => 0,
                     (val, _) => usize::try_from(val).unwrap_or(usize::MAX),
                 };
-                words(final_count, self.common)
+                words(py, final_count, self.common)?
             }
             LoremMethod::Paragraphs | LoremMethod::Blocks => {
                 if val <= 0 {
                     return Ok(Cow::Borrowed(""));
                 }
                 let count = usize::try_from(val).unwrap_or(usize::MAX);
-                let paras = paragraphs(count, self.common);
+                let paras = paragraphs(py, count, self.common)?;
                 if matches!(self.method, LoremMethod::Paragraphs) {
                     paras
                         .into_iter()

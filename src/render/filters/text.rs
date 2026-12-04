@@ -1406,7 +1406,12 @@ impl ResolveFilter for WordcountFilter {
         let content = match variable {
             Some(content) => {
                 let content_string = content.resolve_string(context)?;
-                let word_count = content_string.as_raw().split_whitespace().count();
+                // Python's `str.split()` also splits on U+001C to U+001F.
+                let word_count = content_string
+                    .as_raw()
+                    .split(is_python_whitespace)
+                    .filter(|word| !word.is_empty())
+                    .count();
                 Content::Int(word_count.into())
             }
             None => Content::Int(0.into()),
