@@ -12,6 +12,8 @@ Security: `truncatechars_html` escapes text that ends exactly at its limit. Befo
 
 On Django 6.0 and later, `urlize` builds `www.` and bare-domain links natively and repeats Django's deprecation warning. `truncatechars_html` and `truncatewords_html` handle every named character reference and `&` in attribute values without calling Django. ([#468](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/468))
 
+On Django 6.1 and later, compiling a template that uses a custom compile function takes about half as long (98 µs → 57 µs in the benchmark), the same as on 5.2. ([#469](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/469))
+
 ## 2026.11.6
 
 Break the small module cycles that deslop-please reported, by moving shared filter helpers, date formatting and the translation catalog cache down a layer; behavior is unchanged. ([#446](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/446))
