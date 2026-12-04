@@ -1,5 +1,5 @@
 //! Standalone built-in tags: `lorem`, `comment`, `now`, `regroup`, `widthratio`, and `url`.
-use crate::gc::Gc;
+use crate::gc::{Gc, GcOnceLock};
 use crate::parse::Comment;
 use crate::parse::Lorem;
 use crate::parse::Now;
@@ -135,12 +135,7 @@ impl Parser<'_, '_> {
     }
 
     pub(in crate::parse) fn parse_now(&self, parts: TagParts) -> Result<Now, PyParseError> {
-        let version = self.py.import("django")?.getattr("VERSION")?;
-        let series = (
-            version.get_item(0)?.extract::<u8>()?,
-            version.get_item(1)?.extract::<u8>()?,
-        );
-        if series >= (6, 2) {
+        if self.engine.django_series >= (6, 2) {
             let mut tokens = self.argument_spans(parts);
             let asvar = if tokens.len() == 3 && self.template.content(tokens[1]) == "as" {
                 let target = tokens.pop();
@@ -196,55 +191,79 @@ impl Parser<'_, '_> {
         &self,
         parts: TagParts,
     ) -> Result<TokenTree, PyParseError> {
-        let tokens = TagElementKwargLexer::new(self.template, parts)
+        // Django splits the tag into words. Only the first is an expression:
+        // the key and the name are text, whatever characters they hold.
+        let spans = self.argument_spans(parts);
+        let error = crate::template::django_rusty_templates::TemplateSyntaxError::new_err;
+        let [target, by, key, as_, asvar] = spans.as_slice() else {
+            return Err(error("'regroup' tag takes five arguments").into());
+        };
+        if self.template.content(*by) != "by" {
+            return Err(error("second argument to 'regroup' tag must be 'by'").into());
+        }
+        if self.template.content(*as_) != "as" {
+            return Err(error("next-to-last argument to 'regroup' tag must be 'as'").into());
+        }
+        let target = TagElementKwargLexer::new(self.template, TagParts { at: *target })
             .with_modern_syntax(self.engine.django_series >= (6, 0))
             .collect::<Result<Vec<_>, _>>()
             .map_err(ParseError::from)?;
-        let error = crate::template::django_rusty_templates::TemplateSyntaxError::new_err;
-        if tokens.len() != 5 {
-            return Err(error("'regroup' tag takes five arguments").into());
+        // One expression, with no `name=` in front of it.
+        let [target] = target.as_slice() else {
+            return Err(error("Could not parse the remainder").into());
+        };
+        if target.kwarg.is_some() {
+            return Err(error("Could not parse the remainder").into());
         }
-        if self.template.content(tokens[1].at) != "by" {
-            return Err(error("second argument to 'regroup' tag must be 'by'").into());
-        }
-        if self.template.content(tokens[3].at) != "as" {
-            return Err(error("next-to-last argument to 'regroup' tag must be 'as'").into());
-        }
-        let target = tokens[0].parse(self)?;
-        let asvar = self.template.content(tokens[4].at).to_string();
-        let key = self.template.content(tokens[2].at);
+        let target = target.parse(self)?;
+        let asvar = self.template.content(*asvar).to_string();
+        let key = self.template.content(*key);
         let lookup = (!key.is_empty()
             && key.split('.').all(|part| {
                 !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_')
             }))
         .then(|| key.split('.').map(str::to_string).collect());
-        let expression = format!("{asvar}.{key}");
-        let builtins = pyo3::types::PyList::empty(self.py);
-        for module in [
-            "django.template.defaulttags",
-            "django.template.defaultfilters",
-            "django.template.loader_tags",
-        ] {
-            builtins.append(self.py.import(module)?.getattr("register")?)?;
-        }
-        let parser = self
-            .py
-            .import("django.template.base")?
-            .getattr("Parser")?
-            .call1((
-                pyo3::types::PyList::empty(self.py),
-                self.py.None(),
-                builtins,
-            ))?;
-        let filters = parser.getattr("filters")?;
-        for (name, filter) in &self.external_filters {
-            filters.set_item(name, filter)?;
-        }
-        let expression = Gc::new(
-            parser
-                .call_method1("compile_filter", (expression,))?
-                .unbind(),
-        );
+        // Django compiles `asvar.key` as a variable here, which can raise a
+        // syntax error. Plain names can't, so their expression waits until a
+        // render needs it.
+        let plain_name = |name: &str| {
+            name.chars().all(dtl_lexer::common::is_word_char)
+                && name
+                    .chars()
+                    .next()
+                    .is_some_and(|first| first != '_' && !first.is_numeric())
+        };
+        let expression = if lookup.is_some() && plain_name(&asvar) && key.split('.').all(plain_name)
+        {
+            Gc::new(GcOnceLock::new())
+        } else {
+            let builtins = pyo3::types::PyList::empty(self.py);
+            for module in [
+                "django.template.defaulttags",
+                "django.template.defaultfilters",
+                "django.template.loader_tags",
+            ] {
+                builtins.append(self.py.import(module)?.getattr("register")?)?;
+            }
+            let parser = self
+                .py
+                .import("django.template.base")?
+                .getattr("Parser")?
+                .call1((
+                    pyo3::types::PyList::empty(self.py),
+                    self.py.None(),
+                    builtins,
+                ))?;
+            let filters = parser.getattr("filters")?;
+            for (name, filter) in &self.external_filters {
+                filters.set_item(name, filter)?;
+            }
+            Gc::new(GcOnceLock::with_value(
+                parser
+                    .call_method1("compile_filter", (format!("{asvar}.{key}"),))?
+                    .unbind(),
+            ))
+        };
         Ok(TokenTree::tag(Tag::Regroup(Regroup {
             target,
             expression,

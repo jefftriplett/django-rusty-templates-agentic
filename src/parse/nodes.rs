@@ -1,6 +1,6 @@
 //! Node types that make up the parsed `TokenTree`.
 use crate::filters::FilterType;
-use crate::gc::Gc;
+use crate::gc::{Gc, GcOnceLock};
 use crate::parse::Filter;
 use crate::parse::IfCondition;
 use crate::parse::StockNode;
@@ -53,7 +53,10 @@ impl PartialEq for InclusionTag {
 #[derive(Clone, Debug)]
 pub struct Regroup {
     pub target: TagElement,
-    pub expression: Gc<Py<PyAny>>,
+    /// Django's compiled `FilterExpression` for the key. A plain key path
+    /// is looked up natively, so its expression is only compiled if a render
+    /// needs it.
+    pub expression: Gc<GcOnceLock<Py<PyAny>>>,
     pub asvar: String,
     /// The attribute path of a plain `by` key, such as `["country", "name"]`.
     /// Keys with filters or literals resolve through `expression`.
