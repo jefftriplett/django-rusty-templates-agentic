@@ -4,12 +4,15 @@ use std::borrow::Cow;
 
 use html_escape::encode_quoted_attribute_to_string;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyString};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{
+    PyBool, PyDate, PyDateTime, PyDict, PyFloat, PyInt, PyList, PyString, PyTime, PyTuple,
+};
 
 use super::number::{python_float_repr, python_float_str};
 use super::python::ResolvedArgument;
 use super::shared::{exact_sequence, is_exact_safe_string};
-use super::{CONDITIONAL_ESCAPE, ResolveFilter, SAFESTRING};
+use super::{CONDITIONAL_ESCAPE, ResolveFilter, SAFESTRING, is_lazy_string};
 use crate::filters::{
     EscapeFilter, EscapejsFilter, ForceEscapeFilter, JsonScriptFilter, SafeFilter,
 };
@@ -192,8 +195,8 @@ fn push_json_string(text: &str, output: &mut String) {
 }
 
 /// Writes `value` as `json.dumps` would with Django's encoder. Returns
-/// `false` for values left to Django: subclasses, lazy strings, dates,
-/// decimals, other keys and deep nesting.
+/// `false` for values left to Django: subclasses, other keys, deep nesting
+/// and what [`encoder_default`] leaves.
 fn push_json(value: &Bound<'_, PyAny>, depth: usize, output: &mut String) -> PyResult<bool> {
     if depth > MAX_JSON_DEPTH {
         return Ok(false);
@@ -259,9 +262,74 @@ fn push_json(value: &Bound<'_, PyAny>, depth: usize, output: &mut String) -> PyR
         }
         output.push('}');
     } else {
-        return Ok(false);
+        return match encoder_default(value)? {
+            Some(text) => {
+                push_json_string(&text, output);
+                Ok(true)
+            }
+            None => Ok(false),
+        };
     }
     Ok(true)
+}
+
+static DECIMAL: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static UUID: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+/// The string `DjangoJSONEncoder.default` gives for a value `json` can't
+/// write itself: a `datetime`, `date`, naive `time`, `Decimal`, `UUID` or
+/// lazy string. `None` leaves the value to Django: subclasses of the types
+/// `json` writes, aware times (an error), `timedelta`s and anything else.
+fn encoder_default(value: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+    let py = value.py();
+    // `json` writes these and their subclasses without asking `default`.
+    if value.is_instance_of::<PyString>()
+        || value.is_instance_of::<PyInt>()
+        || value.is_instance_of::<PyFloat>()
+        || value.is_instance_of::<PyList>()
+        || value.is_instance_of::<PyTuple>()
+        || value.is_instance_of::<PyDict>()
+    {
+        return Ok(None);
+    }
+    let isoformat = || -> PyResult<Option<String>> {
+        let text: String = value.call_method0("isoformat")?.extract()?;
+        Ok(text.is_ascii().then_some(text))
+    };
+    let microsecond = || value.getattr("microsecond")?.is_truthy();
+    if value.is_instance_of::<PyDateTime>() {
+        let Some(mut text) = isoformat()? else {
+            return Ok(None);
+        };
+        // ECMA-262 has milliseconds, and writes UTC as "Z".
+        if microsecond()? && text.len() >= 26 {
+            text.replace_range(23..26, "");
+        }
+        if let Some(utc) = text.strip_suffix("+00:00") {
+            text = format!("{utc}Z");
+        }
+        Ok(Some(text))
+    } else if value.is_instance_of::<PyDate>() {
+        isoformat()
+    } else if value.is_instance_of::<PyTime>() {
+        if !value.call_method0("utcoffset")?.is_none() {
+            return Ok(None);
+        }
+        let Some(mut text) = isoformat()? else {
+            return Ok(None);
+        };
+        if microsecond()? {
+            text.truncate(12);
+        }
+        Ok(Some(text))
+    } else if value.is_instance(DECIMAL.import(py, "decimal", "Decimal")?)?
+        || value.is_instance(UUID.import(py, "uuid", "UUID")?)?
+        || is_lazy_string(value)?
+    {
+        Ok(Some(value.str()?.to_str()?.to_string()))
+    } else {
+        Ok(None)
+    }
 }
 
 impl ResolveFilter for JsonScriptFilter {

@@ -6,7 +6,9 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 
 use super::shared::{RAW_TEXT_ELEMENTS, is_python_whitespace};
-use super::{ResolveFilter, Text, integer_argument, string_filter_result, string_filter_text};
+use super::{
+    ResolveFilter, Text, integer_argument, string_filter_result, string_filter_text, stringified,
+};
 use crate::filters::{
     TruncateCharsFilter, TruncateCharsHtmlFilter, TruncateWordsFilter, TruncateWordsHtmlFilter,
 };
@@ -626,6 +628,8 @@ impl ResolveFilter for TruncateWordsHtmlFilter {
         context: &mut Context,
     ) -> ResolveResult<'t, 'py> {
         let argument = self.django.resolve_argument(py, template, context)?;
+        // After the argument: a missing one raises before `str(value)` runs.
+        let variable = stringified(variable, py)?;
         if let Some(length) = argument.value().and_then(integer_argument)
             && let Some(text) = Text::from_variable(variable.as_ref(), py)?
         {
@@ -650,6 +654,8 @@ impl ResolveFilter for TruncateCharsHtmlFilter {
         context: &mut Context,
     ) -> ResolveResult<'t, 'py> {
         let argument = self.django.resolve_argument(py, template, context)?;
+        // After the argument: a missing one raises before `str(value)` runs.
+        let variable = stringified(variable, py)?;
         if let Some(length) = argument.value().and_then(integer_argument)
             && let Some(text) = Text::from_variable(variable.as_ref(), py)?
             && let Some(truncated) = truncate_chars_html(text.as_str(), length, py, context)?
@@ -669,6 +675,8 @@ impl ResolveFilter for TruncateCharsFilter {
         context: &mut Context,
     ) -> ResolveResult<'t, 'py> {
         let argument = self.django.resolve_argument(py, template, context)?;
+        // After the argument: a missing one raises before `str(value)` runs.
+        let variable = stringified(variable, py)?;
         let length = argument.value().and_then(integer_argument);
         if let Some(length) = length
             && let Some(text) = Text::from_variable(variable.as_ref(), py)?
