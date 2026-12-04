@@ -1129,6 +1129,15 @@ impl Context {
         Ok(layers)
     }
 
+    /// The dicts of [`Self::layers`], lowest first.
+    pub(crate) fn layer_dicts<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        Ok(self
+            .layers(py)?
+            .into_iter()
+            .map(|(_, values)| values)
+            .collect())
+    }
+
     fn in_builtins_layer(&self, key: &str) -> bool {
         BUILTIN_NAMES.contains(&key) || self.builtins_layer.iter().any(|name| name == key)
     }

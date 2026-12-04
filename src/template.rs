@@ -1038,6 +1038,32 @@ pub mod django_rusty_templates {
         pub(crate) engine: Gc<Engine>,
     }
 
+    impl PyEngine {
+        /// Whether Django's own `Engine.get_template` must load this name.
+        ///
+        /// It always does once a test or tool has replaced `find_template`
+        /// on the engine. From Django 6.0 it also does for `name#partial`,
+        /// which gives one of Django's partial templates, and once anything
+        /// has asked for the Python loader objects, which it may have
+        /// patched. Any other lookup is native.
+        fn needs_django_get_template(
+            slf: &Bound<'_, Self>,
+            template_name: &Bound<'_, PyAny>,
+        ) -> PyResult<bool> {
+            let dict = slf.getattr(intern!(slf.py(), "__dict__"))?;
+            if dict.contains(intern!(slf.py(), "find_template"))? {
+                return Ok(true);
+            }
+            if slf.borrow().engine.django_series < (6, 0) {
+                return Ok(false);
+            }
+            let partial = template_name
+                .cast::<PyString>()
+                .is_ok_and(|name| name.to_str().is_ok_and(|name| name.contains('#')));
+            Ok(partial || dict.contains(intern!(slf.py(), "_template_loaders"))?)
+        }
+    }
+
     #[pymethods]
     impl PyEngine {
         /// Compiled engines and templates don't change, so a copy shares
@@ -1243,9 +1269,7 @@ pub mod django_rusty_templates {
         ) -> PyResult<Bound<'py, PyAny>> {
             let py = slf.py();
             let template_name = template_name.unwrap_or_else(|| py.None().into_bound(py));
-            if slf.getattr("__dict__")?.contains("find_template")?
-                || slf.borrow().engine.django_series >= (6, 0)
-            {
+            if Self::needs_django_get_template(&slf, &template_name)? {
                 return py
                     .import("django_rusty_templates")?
                     .getattr("_django_get_template")?
@@ -1264,9 +1288,7 @@ pub mod django_rusty_templates {
             template_name: Bound<'py, PyAny>,
         ) -> PyResult<Bound<'py, PyAny>> {
             let py = slf.py();
-            if slf.getattr("__dict__")?.contains("find_template")?
-                || slf.borrow().engine.django_series >= (6, 0)
-            {
+            if Self::needs_django_get_template(&slf, &template_name)? {
                 // This template may be the loader cache's own object.
                 let template = Self::get_template(slf, Some(template_name))?;
                 return match template.extract::<PyRef<'_, Template>>() {
