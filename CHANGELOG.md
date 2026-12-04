@@ -8,6 +8,10 @@ A loaded library that registers a built-in tag name such as `now` or `url` now r
 
 On Django 6.0 and later, `get_template` loads a plain template name natively: a cached lookup drops from 1.9 µs to 0.43 µs. `{% debug %}` prints each layer of the context and `{% regroup ... as 1groups %}` compiles, both as in Django. ([#465](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/465))
 
+Security: `truncatechars_html` escapes text that ends exactly at its limit. Before, `&lt;script&gt;` in safe input could come out as a real tag, as it did in Django before 5.2.18, 6.0.11 and 6.1.4. ([#467](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/467))
+
+On Django 6.0 and later, `urlize` builds `www.` and bare-domain links natively and repeats Django's deprecation warning. `truncatechars_html` and `truncatewords_html` handle every named character reference and `&` in attribute values without calling Django. ([#468](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/468))
+
 ## 2026.11.6
 
 Break the small module cycles that deslop-please reported, by moving shared filter helpers, date formatting and the translation catalog cache down a layer; behavior is unchanged. ([#446](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/446))
