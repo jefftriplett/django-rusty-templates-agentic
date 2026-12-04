@@ -33,6 +33,25 @@ pub(super) fn exact_sequence<'py>(value: &Bound<'py, PyAny>) -> Option<Vec<Bound
     }
 }
 
+/// The items `for item in value` yields: a list, tuple, `QuerySet`,
+/// generator or any other iterable. Whatever iterating raises is returned,
+/// as Django's filter would raise it. `None` for strings, whose characters
+/// are left to Django.
+///
+/// A generator is used up by this, so a caller that then calls Django must
+/// give it these items in place of `value`.
+pub(super) fn iterable_items<'py>(
+    value: &Bound<'py, PyAny>,
+) -> PyResult<Option<Vec<Bound<'py, PyAny>>>> {
+    if let Some(items) = exact_sequence(value) {
+        return Ok(Some(items));
+    }
+    if value.is_instance_of::<PyString>() {
+        return Ok(None);
+    }
+    value.try_iter()?.collect::<PyResult<Vec<_>>>().map(Some)
+}
+
 /// The argument of `stringformat` as text, when it is a string.
 pub(super) fn format_spec_text<'a>(argument: &'a Content<'_, '_>) -> Option<&'a str> {
     match argument {

@@ -11,7 +11,7 @@ use pyo3::types::{
     PyDict, PyFloat, PyInt, PyList, PyRange, PySequence, PySlice, PyString, PyTuple,
 };
 
-use super::shared::{exact_sequence, format_spec_text, is_exact_safe_string};
+use super::shared::{exact_sequence, format_spec_text, is_exact_safe_string, iterable_items};
 use super::{
     CONDITIONAL_ESCAPE, MARK_FILTER_SAFE, ResolveFilter, SAFEDATA, SAFESTRING, string_filter_text,
 };
@@ -457,22 +457,14 @@ impl ResolveFilter for MakeListFilter {
     }
 }
 
-/// The items of an exact list or tuple, which `escapeseq` and `safeseq`
-/// walk natively. Other iterables are left to Django.
-fn sequence_items<'py>(variable: Option<&Content<'_, 'py>>) -> Option<Vec<Bound<'py, PyAny>>> {
-    let Some(Content::Py(value)) = variable else {
-        return None;
-    };
-    if let Ok(list) = value.cast::<PyList>()
-        && value.is_exact_instance_of::<PyList>()
-    {
-        Some(list.iter().collect())
-    } else if let Ok(tuple) = value.cast::<PyTuple>()
-        && value.is_exact_instance_of::<PyTuple>()
-    {
-        Some(tuple.iter().collect())
-    } else {
-        None
+/// The items `escapeseq` and `safeseq` walk natively: those of any iterable
+/// from the context but a string.
+fn sequence_items<'py>(
+    variable: Option<&Content<'_, 'py>>,
+) -> PyResult<Option<Vec<Bound<'py, PyAny>>>> {
+    match variable {
+        Some(Content::Py(value)) => iterable_items(value),
+        _ => Ok(None),
     }
 }
 
@@ -484,7 +476,7 @@ impl ResolveFilter for EscapeseqFilter {
         template: TemplateString<'t>,
         context: &mut Context,
     ) -> ResolveResult<'t, 'py> {
-        let Some(items) = sequence_items(variable.as_ref()) else {
+        let Some(items) = sequence_items(variable.as_ref())? else {
             return self.django.resolve(variable, py, template, context);
         };
         let safe_string = SAFESTRING.import(py, "django.utils.safestring", "SafeString")?;
@@ -518,7 +510,7 @@ impl ResolveFilter for SafeseqFilter {
         template: TemplateString<'t>,
         context: &mut Context,
     ) -> ResolveResult<'t, 'py> {
-        let Some(items) = sequence_items(variable.as_ref()) else {
+        let Some(items) = sequence_items(variable.as_ref())? else {
             return self.django.resolve(variable, py, template, context);
         };
         let safe_string = SAFESTRING.import(py, "django.utils.safestring", "SafeString")?;
@@ -554,18 +546,21 @@ impl ResolveFilter for RandomFilter {
         context: &mut Context,
     ) -> ResolveResult<'t, 'py> {
         // Python's `random.choice` keeps `random.seed()` working; calling it
-        // directly skips the general filter call. Django returns "" for an
-        // empty sequence.
+        // directly skips the general filter call. It takes the length and one
+        // item, so a `QuerySet` runs the queries it runs for Django. Django
+        // returns "" for the `IndexError` of an empty sequence. A string is
+        // left to Django, which keeps a safe string's character safe.
         if let Some(Content::Py(value)) = &variable
-            && (value.is_exact_instance_of::<PyList>() || value.is_exact_instance_of::<PyTuple>())
+            && !value.is_instance_of::<PyString>()
         {
-            if value.len()? == 0 {
-                return Ok(Some("".as_content()));
-            }
             let choice = RANDOM_CHOICE
                 .import(py, "random", "choice")?
-                .call1((value,))?;
-            return Ok(Some(Content::Py(choice)));
+                .call1((value,));
+            return match choice {
+                Ok(choice) => Ok(Some(Content::Py(choice))),
+                Err(error) if error.is_instance_of::<PyIndexError>(py) => Ok(Some("".as_content())),
+                Err(error) => Err(error.into()),
+            };
         }
         self.django.resolve(variable, py, template, context)
     }
@@ -653,7 +648,7 @@ impl ResolveFilter for UnorderedListFilter {
         context: &mut Context,
     ) -> ResolveResult<'t, 'py> {
         if let Some(Content::Py(value)) = &variable
-            && let Some(items) = exact_sequence(value)
+            && let Some(items) = iterable_items(value)?
         {
             let mut output = String::new();
             if push_list_items(&items, 1, context.autoescape, &mut output)? {
@@ -661,6 +656,10 @@ impl ResolveFilter for UnorderedListFilter {
                     output,
                 )))));
             }
+            // Django walks the top level with `iter()` alone, so the items
+            // stand in for a generator that is now used up.
+            let items = Content::Py(PyList::new(py, items)?.into_any());
+            return self.django.resolve(Some(items), py, template, context);
         }
         self.django.resolve(variable, py, template, context)
     }
@@ -802,13 +801,18 @@ fn dictsort<'t, 'py>(
     let Some(Content::Py(value)) = variable else {
         return Ok(None);
     };
-    let Some(items) = exact_sequence(value) else {
-        return Ok(None);
-    };
     let Some(path) = argument.and_then(format_spec_text).and_then(dictsort_path) else {
         return Ok(None);
     };
     let failed = || Some(Content::String(ContentString::String(Cow::Borrowed(""))));
+    // `sorted()` makes a list of any iterable first. Django returns "" for
+    // an `AttributeError` or `TypeError`, such as a value that isn't one.
+    let items = match iterable_items(value) {
+        Ok(Some(items)) => items,
+        Ok(None) => return Ok(None),
+        Err(error) if dictsort_failure(&error, py) => return Ok(failed()),
+        Err(error) => return Err(error),
+    };
     let mut keys = Vec::with_capacity(items.len());
     for item in &items {
         match dictsort_key(item, &path)? {
