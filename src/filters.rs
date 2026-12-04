@@ -318,17 +318,18 @@ pub struct TimesinceFilter {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TitleFilter;
 
-/// Django's `truncatechars`, computed natively for ASCII strings and an
-/// integer length. Other strings call Django's `Truncator` with the cached
-/// translation of the truncation text, and other inputs call Django's filter.
+/// Django's `truncatechars`, computed natively for an integer length. A value
+/// that isn't a string is converted with `str()` first. A length that isn't
+/// an integer calls Django's filter.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TruncateCharsFilter {
     pub django: DjangoFilter,
 }
 
-/// Django's `truncatechars_html`. Strings with an integer length call
-/// Django's HTML `Truncator` with the cached translation of the truncation
-/// text; other inputs call Django's filter.
+/// Django's `truncatechars_html`, computed natively for well-formed HTML and
+/// an integer length. Other HTML, such as comments and raw-text elements,
+/// calls Django's HTML `Truncator` with the cached translation of the
+/// truncation text.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TruncateCharsHtmlFilter {
     pub django: DjangoFilter,
@@ -349,10 +350,8 @@ pub enum Justify {
     Right,
 }
 
-/// Django's `truncatewords`, computed natively for strings and an integer
-/// length. Other inputs call Django's filter.
-/// Django's `pluralize`, computed natively for numbers, bools, lists, tuples
-/// and dicts with a string suffix argument. Other inputs call Django's filter.
+/// Django's `pluralize`, computed natively for any value with a string
+/// suffix argument. Other arguments call Django's filter.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PluralizeFilter {
     pub django: DjangoFilter,
@@ -379,8 +378,7 @@ pub struct UrlencodeFilter {
     pub django: DjangoFilter,
 }
 
-/// Django's `iriencode`, computed natively. Values whose `str()` fails call
-/// Django's filter.
+/// Django's `iriencode`, computed natively.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IriencodeFilter {
     pub django: DjangoFilter,
@@ -490,6 +488,8 @@ pub struct UrlizetruncFilter {
     pub django: DjangoFilter,
 }
 
+/// Django's `truncatewords`, computed natively for an integer length.
+/// Other lengths call Django's filter.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TruncateWordsFilter {
     pub django: DjangoFilter,
