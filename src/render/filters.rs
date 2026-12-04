@@ -351,6 +351,33 @@ fn string_filter_result<'t, 'py>(
     })
 }
 
+/// The `str(value)` that `@stringfilter` applies before a filter sees its
+/// value, for a value that isn't a string already: a model instance, a lazy
+/// translation, a number or `None`. Whatever `__str__` raises is returned, as
+/// Django's filter would raise it.
+///
+/// `SafeData` that isn't a string is left as it is: Django marks that
+/// filter's result safe, which only the value itself can tell it.
+fn stringified<'t, 'py>(
+    variable: Option<Content<'t, 'py>>,
+    py: Python<'py>,
+) -> PyResult<Option<Content<'t, 'py>>> {
+    Ok(match variable {
+        None | Some(Content::String(_)) => variable,
+        Some(Content::Py(object))
+            if object.is_instance_of::<PyString>()
+                || object.is_instance(SAFEDATA.import(
+                    py,
+                    "django.utils.safestring",
+                    "SafeData",
+                )?)? =>
+        {
+            Some(Content::Py(object))
+        }
+        Some(other) => Some(Content::Py(other.to_py(py).str()?.into_any())),
+    })
+}
+
 /// The text a `@stringfilter` sees and whether it is safe: `str()` keeps a
 /// result safe only when it is `SafeData`. Digits, `True` and `False` need no
 /// escaping, so they count as safe.
@@ -360,12 +387,11 @@ fn string_filter_text<'t>(
 ) -> PyResult<(Cow<'t, str>, bool)> {
     fn python_text<'t>(object: &Bound<'_, PyAny>) -> PyResult<(Cow<'t, str>, bool)> {
         let string = object.str()?;
-        let safe = !string.is_exact_instance_of::<PyString>()
-            && string.is_instance(SAFEDATA.import(
-                object.py(),
-                "django.utils.safestring",
-                "SafeData",
-            )?)?;
+        let safe_data = SAFEDATA.import(object.py(), "django.utils.safestring", "SafeData")?;
+        // Safe text from `__str__`, or a safe value that isn't a string:
+        // Django marks an `is_safe` filter's result safe for either.
+        let safe = (!string.is_exact_instance_of::<PyString>() && string.is_instance(safe_data)?)
+            || (!object.is_instance_of::<PyString>() && object.is_instance(safe_data)?);
         Ok((Cow::Owned(string.to_str()?.to_string()), safe))
     }
 

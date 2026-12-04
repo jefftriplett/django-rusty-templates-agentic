@@ -17,7 +17,7 @@ use super::python::ResolvedArgument;
 use super::shared::{RAW_TEXT_ELEMENTS, format_spec_text, is_python_whitespace};
 use super::{
     ResolveFilter, SAFEDATA, SAFESTRING, Text, integer_argument, is_lazy_string, string_argument,
-    string_filter_result, string_filter_text,
+    string_filter_result, string_filter_text, stringified,
 };
 use crate::error::{AnnotatePyErr, PyRenderError, RenderError};
 use crate::filters::{
@@ -343,35 +343,50 @@ impl ResolveFilter for JustifyFilter {
     }
 }
 
-/// Whether `pluralize` picks the singular suffix, or `None` to leave the
-/// value to Django: `float(value) == 1` for numbers, `len(value) == 1` for
-/// sized values. Strings stay with Django, whose `float()` accepts forms
-/// such as `" 1 "` and `"1_0"`.
-fn pluralize_singular(value: &Content<'_, '_>) -> Option<bool> {
+/// Whether `pluralize` picks the singular suffix: `float(value) == 1` for
+/// numbers and `len(value) == 1` for sized values. `None` when Django gives
+/// neither suffix, because the value is an invalid string or has no length.
+fn pluralize_singular(value: &Content<'_, '_>, py: Python<'_>) -> PyResult<Option<bool>> {
     match value {
-        // `float()` of an int too big for a float raises `OverflowError`.
-        Content::Int(n) => n.to_i64().map(|n| n == 1),
+        Content::Int(n) => {
+            if let Some(n) = n.to_i64() {
+                return Ok(Some(n == 1));
+            }
+        }
         #[expect(clippy::float_cmp, reason = "Django compares `float(value) == 1`")]
-        Content::Float(n) => Some(*n == 1.0),
-        Content::Bool(b) => Some(*b),
-        Content::String(_) => None,
+        Content::Float(n) => return Ok(Some(*n == 1.0)),
+        Content::Bool(b) => return Ok(Some(*b)),
         Content::Py(object) => {
-            if object.is_exact_instance_of::<PyInt>() {
-                object.extract::<i64>().ok().map(|n| n == 1)
+            if object.is_exact_instance_of::<PyInt>()
+                && let Ok(n) = object.extract::<i64>()
+            {
+                return Ok(Some(n == 1));
             } else if object.is_exact_instance_of::<PyBool>() {
-                object.extract::<bool>().ok()
-            } else if object.is_exact_instance_of::<PyFloat>() {
-                #[expect(clippy::float_cmp, reason = "Django compares `float(value) == 1`")]
-                object.extract::<f64>().ok().map(|n| n == 1.0)
+                return Ok(Some(object.extract::<bool>()?));
             } else if object.is_exact_instance_of::<PyList>()
                 || object.is_exact_instance_of::<PyTuple>()
                 || object.is_exact_instance_of::<PyDict>()
             {
-                object.len().ok().map(|len| len == 1)
-            } else {
-                None
+                return Ok(Some(object.len()? == 1));
             }
         }
+        Content::String(_) => {}
+    }
+    // Python decides for anything else: strings in the forms `float()`
+    // accepts, `Decimal`s, and sized objects such as a `QuerySet`. Errors
+    // other than the two Django catches are raised, such as the
+    // `OverflowError` of an int too big for a float.
+    let value = value.to_py(py);
+    match py.get_type::<PyFloat>().call1((&value,)) {
+        #[expect(clippy::float_cmp, reason = "Django compares `float(value) == 1`")]
+        Ok(number) => Ok(Some(number.extract::<f64>()? == 1.0)),
+        Err(error) if error.is_instance_of::<pyo3::exceptions::PyValueError>(py) => Ok(None),
+        Err(error) if error.is_instance_of::<PyTypeError>(py) => match value.len() {
+            Ok(length) => Ok(Some(length == 1)),
+            Err(error) if error.is_instance_of::<PyTypeError>(py) => Ok(None),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
     }
 }
 
@@ -403,20 +418,18 @@ impl ResolveFilter for PluralizeFilter {
             }
             let singular_value = match &variable {
                 // Django's filter gets "", and `float("")` fails.
-                None => Some(None),
-                Some(value) => pluralize_singular(value).map(Some),
+                None => None,
+                Some(value) => pluralize_singular(value, py)?,
             };
-            if let Some(singular_value) = singular_value {
-                let suffix = match singular_value {
-                    None => "",
-                    Some(true) => singular,
-                    Some(false) => plural,
-                };
-                // The suffix is a plain `str`, so it is escaped.
-                return Ok(Some(Content::String(ContentString::HtmlUnsafe(
-                    Cow::Owned(suffix.to_string()),
-                ))));
-            }
+            let suffix = match singular_value {
+                None => "",
+                Some(true) => singular,
+                Some(false) => plural,
+            };
+            // The suffix is a plain `str`, so it is escaped.
+            return Ok(Some(Content::String(ContentString::HtmlUnsafe(
+                Cow::Owned(suffix.to_string()),
+            ))));
         }
         self.django.call(variable, argument, py, context)
     }
@@ -658,6 +671,7 @@ impl ResolveFilter for StriptagsFilter {
         template: TemplateString<'t>,
         context: &mut Context,
     ) -> ResolveResult<'t, 'py> {
+        let variable = stringified(variable, py)?;
         if let Some(text) = Text::from_variable(variable.as_ref(), py)?
             && let Some(stripped) = strip_simple_tags(text.as_str())
         {
@@ -679,7 +693,7 @@ enum FormatAlign {
 }
 
 /// What `%` formatting puts before a positive number.
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 enum PositiveSign {
     #[default]
     Nothing,
@@ -850,6 +864,99 @@ impl FormatSpec {
     }
 }
 
+static DECIMAL: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+impl FormatSpec {
+    /// A float under any conversion: `%s` writes `str(value)`, and `%d`
+    /// truncates as `int(value)` does.
+    fn format_float_value(&self, value: f64) -> Option<String> {
+        match self.conversion {
+            b's' => self.format_text(&python_float_str(value)),
+            b'd' | b'i' if value.is_finite() => {
+                self.format_int(value.trunc().to_i64().filter(|_| value.abs() < 9.0e18)?)
+            }
+            _ => self.format_float(value),
+        }
+    }
+
+    /// A value from the context that is neither a number nor a string.
+    /// `%s` writes `str(value)` for any object, such as a model instance,
+    /// `None` or a lazy translation. A `Decimal` converts as Python's `%`
+    /// converts it: `float()` for `%f` and `%e`, `int()` for `%d`.
+    ///
+    /// `None` leaves the value to Django. Django returns "" for a
+    /// `ValueError` or `TypeError`, and so does this.
+    fn format_object<'t, 'py>(
+        &self,
+        value: &Bound<'py, PyAny>,
+        context: &Context,
+    ) -> PyResult<Option<Content<'t, 'py>>> {
+        let py = value.py();
+        // Django marks the result of safe input safe; only strings are
+        // handled as such here.
+        if value.is_instance_of::<PyString>()
+            || value.is_instance(SAFEDATA.import(py, "django.utils.safestring", "SafeData")?)?
+        {
+            return Ok(None);
+        }
+        let plain = |output: String| Text::Plain("").into_content(output, context);
+        let failed = |error: PyErr| {
+            if error.is_instance_of::<pyo3::exceptions::PyValueError>(py)
+                || error.is_instance_of::<PyTypeError>(py)
+            {
+                Ok(Some("".as_content()))
+            } else {
+                Err(error)
+            }
+        };
+        if self.conversion == b's' {
+            let text = match value.str() {
+                Ok(text) => text,
+                Err(error) => return failed(error),
+            };
+            // When the specifier leaves the text as it is, Python's `%`
+            // returns the `str()` result itself, so a `SafeString` from
+            // `__str__` stays safe. Padded or cut text is a new plain `str`.
+            let length = text.len()?;
+            let unchanged = self.width <= length
+                && self.precision.is_none_or(|precision| precision >= length)
+                && self.positive == PositiveSign::Nothing;
+            if unchanged
+                && !text.is_exact_instance_of::<PyString>()
+                && text.is_instance(SAFEDATA.import(
+                    py,
+                    "django.utils.safestring",
+                    "SafeData",
+                )?)?
+            {
+                return Ok(Some(Content::Py(text.into_any())));
+            }
+            return Ok(self.format_text(text.to_str()?).map(plain));
+        }
+        if !value
+            .get_type()
+            .is(DECIMAL.import(py, "decimal", "Decimal")?)
+        {
+            return Ok(None);
+        }
+        let number = match self.conversion {
+            b'd' | b'i' => match value.call_method0("__int__") {
+                Ok(integer) => integer
+                    .extract::<i64>()
+                    .ok()
+                    .and_then(|integer| self.format_int(integer)),
+                Err(error) => return failed(error),
+            },
+            b'f' | b'F' | b'e' | b'E' => match value.call_method0("__float__") {
+                Ok(float) => self.format_float(float.extract()?),
+                Err(error) => return failed(error),
+            },
+            _ => None,
+        };
+        Ok(number.map(|output| Content::String(ContentString::String(Cow::Owned(output)))))
+    }
+}
+
 impl ResolveFilter for StringformatFilter {
     fn resolve<'t, 'py>(
         &self,
@@ -873,7 +980,7 @@ impl ResolveFilter for StringformatFilter {
                         .ok()
                         .and_then(|value| spec.format_int(value)),
                 ),
-                Some(Content::Float(value)) => number(spec.format_float(*value)),
+                Some(Content::Float(value)) => number(spec.format_float_value(*value)),
                 Some(Content::Py(value)) if value.is_exact_instance_of::<PyInt>() => number(
                     value
                         .extract::<i64>()
@@ -884,13 +991,16 @@ impl ResolveFilter for StringformatFilter {
                     value
                         .extract::<f64>()
                         .ok()
-                        .and_then(|value| spec.format_float(value)),
+                        .and_then(|value| spec.format_float_value(value)),
                 ),
                 _ => match Text::from_variable(variable.as_ref(), py)? {
                     Some(text) => spec
                         .format_text(text.as_str())
                         .map(|output| text.into_content(output, context)),
-                    None => None,
+                    None => match &variable {
+                        Some(Content::Py(value)) => spec.format_object(value, context)?,
+                        _ => None,
+                    },
                 },
             };
             if let Some(formatted) = formatted {
@@ -1061,6 +1171,7 @@ impl ResolveFilter for UrlizeFilter {
         template: TemplateString<'t>,
         context: &mut Context,
     ) -> ResolveResult<'t, 'py> {
+        let variable = stringified(variable, py)?;
         if let Some(text) = Text::from_variable(variable.as_ref(), py)? {
             let safe = matches!(text, Text::Safe(_));
             let output = urlize_text(
@@ -1089,6 +1200,8 @@ impl ResolveFilter for UrlizetruncFilter {
         context: &mut Context,
     ) -> ResolveResult<'t, 'py> {
         let argument = self.django.resolve_argument(py, template, context)?;
+        // After the argument: a missing one raises before `str(value)` runs.
+        let variable = stringified(variable, py)?;
         if let Some(limit) = argument.value().and_then(integer_argument)
             && let Some(text) = Text::from_variable(variable.as_ref(), py)?
         {
