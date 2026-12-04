@@ -403,7 +403,9 @@ fn unescape_data(data: &str, last: bool) -> Option<Cow<'_, str>> {
     };
     if last
         && let Some(position) = data.rfind('&')
-        && !data[position..].contains(|c: char| c == ';' || is_python_whitespace(c))
+        // Python looks for exactly these after the last `&`. Without one
+        // it waits for more text, and Django never asks for the rest.
+        && !data[position..].contains(['\t', '\n', '\r', '\x0c', ' ', ';'])
     {
         return None;
     }
