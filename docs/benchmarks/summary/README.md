@@ -50,10 +50,45 @@ Between `5c9d8aa` and `a743f2c` (#431–#435) nothing here moved beyond noise. T
 
 Compiling the mixed template is the one scenario where Django is faster. Its custom tag isn't marked as an isolated compiler, so Django's parser compiles the whole template before Rust compiles the native regions. Marking the tag, or listing it in the `isolated_tags` engine option, avoids that.
 
+## Django 6.1
+
+The runs above all used Django 5.2. This one used Django 6.1.4 on the branch for #449 at `1d0df8a` (2026-12-04), with the same machine, Python and script: [2026-12-04-1d0df8a-django-6.1.json](2026-12-04-1d0df8a-django-6.1.json). It is the first run after plain template names started loading natively on Django 6.0 and later (#449).
+
+| Scenario | Django | Rusty | Rusty vs Django |
+|---|---:|---:|---:|
+| **Warm, cached loader** | | | |
+| tiny template | 5.2 | 0.9 | 5.89× |
+| table with filters | 5,819.5 | 367.7 | 15.82× |
+| inheritance and includes | 187.6 | 18.6 | 10.08× |
+| model-style objects | 1,667.0 | 141.8 | 11.75× |
+| tiny template, 30 context keys | 5.2 | 0.8 | 6.28× |
+| tiny template, 100 context keys | 5.2 | 0.8 | 6.22× |
+| tiny template, 500 context keys | 5.2 | 0.8 | 6.26× |
+| urlize on email addresses | 2,878.2 | 148.9 | 19.33× |
+| custom simple_tag per row | 334.1 | 45.7 | 7.31× |
+| custom filter per row | 345.2 | 48.7 | 7.08× |
+| mixed template | 1,994.1 | 276.0 | 7.23× |
+| **Load and render, no cached loader** | | | |
+| table with filters | 5,958.3 | 391.0 | 15.24× |
+| inheritance and includes | 429.8 | 85.3 | 5.04× |
+| mixed template | 2,077.8 | 415.9 | 5.0× |
+| **Compile only, no cached loader** | | | |
+| tiny template | 9.7 | 0.9 | 10.86× |
+| table with filters | 108.4 | 5.3 | 20.6× |
+| inheritance and includes | 50.6 | 3.4 | 14.88× |
+| mixed template | 44.5 | 101.3 | 0.44× |
+| **Warm, debug=True** | | | |
+| table with filters | 5,807.4 | 348.7 | 16.65× |
+| mixed template | 1,998.0 | 271.6 | 7.36× |
+
+The results are close to the Django 5.2 run, with one exception. Compiling the mixed template, whose custom tag isn't marked as an isolated compiler, takes about twice as long as on 5.2, so Django is more than twice as fast there (#455).
+
 ## Adding a run
 
 1. Build a release extension: `uv run maturin develop --release`.
 2. Run `uv run python scripts/benchmark_summary.py --json-output docs/benchmarks/summary/<name>.json` on a quiet machine. Name the file after the release, or after the date and commit for an unreleased `main`.
 3. Add the run to the table above and update the comparison.
+
+To measure another Django series, add `--with "django>=6.1,<6.2"` (for example) to `uv run` and put the series in the file name.
 
 To measure an older commit, build it in a separate worktree and run the current script with that worktree's interpreter, so both runs use the same scenarios.
