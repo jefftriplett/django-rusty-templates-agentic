@@ -18,7 +18,7 @@ def no_python_lookup(monkeypatch):
 
 
 @pytest.mark.usefixtures("no_python_lookup")
-@pytest.mark.parametrize("name", ["basic.txt", "full_example.html"])
+@pytest.mark.parametrize("name", ["basic.txt", "name_snippet.txt"])
 def test_plain_names_load_natively(name):
     backend = engines["rusty"]
     for _ in range(2):

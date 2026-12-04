@@ -191,23 +191,33 @@ impl Parser<'_, '_> {
         &self,
         parts: TagParts,
     ) -> Result<TokenTree, PyParseError> {
-        let tokens = TagElementKwargLexer::new(self.template, parts)
+        // Django splits the tag into words. Only the first is an expression:
+        // the key and the name are text, whatever characters they hold.
+        let spans = self.argument_spans(parts);
+        let error = crate::template::django_rusty_templates::TemplateSyntaxError::new_err;
+        let [target, by, key, as_, asvar] = spans.as_slice() else {
+            return Err(error("'regroup' tag takes five arguments").into());
+        };
+        if self.template.content(*by) != "by" {
+            return Err(error("second argument to 'regroup' tag must be 'by'").into());
+        }
+        if self.template.content(*as_) != "as" {
+            return Err(error("next-to-last argument to 'regroup' tag must be 'as'").into());
+        }
+        let target = TagElementKwargLexer::new(self.template, TagParts { at: *target })
             .with_modern_syntax(self.engine.django_series >= (6, 0))
             .collect::<Result<Vec<_>, _>>()
             .map_err(ParseError::from)?;
-        let error = crate::template::django_rusty_templates::TemplateSyntaxError::new_err;
-        if tokens.len() != 5 {
-            return Err(error("'regroup' tag takes five arguments").into());
+        // One expression, with no `name=` in front of it.
+        let [target] = target.as_slice() else {
+            return Err(error("Could not parse the remainder").into());
+        };
+        if target.kwarg.is_some() {
+            return Err(error("Could not parse the remainder").into());
         }
-        if self.template.content(tokens[1].at) != "by" {
-            return Err(error("second argument to 'regroup' tag must be 'by'").into());
-        }
-        if self.template.content(tokens[3].at) != "as" {
-            return Err(error("next-to-last argument to 'regroup' tag must be 'as'").into());
-        }
-        let target = tokens[0].parse(self)?;
-        let asvar = self.template.content(tokens[4].at).to_string();
-        let key = self.template.content(tokens[2].at);
+        let target = target.parse(self)?;
+        let asvar = self.template.content(*asvar).to_string();
+        let key = self.template.content(*key);
         let lookup = (!key.is_empty()
             && key.split('.').all(|part| {
                 !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_')
