@@ -14,6 +14,7 @@ use dtl_lexer::types::TemplateString;
 
 mod date;
 mod escape;
+mod html5_entities;
 mod number;
 mod python;
 mod sequence;
