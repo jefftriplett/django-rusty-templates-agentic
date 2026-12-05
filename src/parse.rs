@@ -270,6 +270,32 @@ pub enum Source {
     InteropRegion,
 }
 
+thread_local! {
+    /// the parser whose custom compiler is running on this thread.
+    static ACTIVE_PARSER: std::cell::Cell<*mut ()> =
+        const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+/// `parser.parse(until)` of the custom compiler now running,
+/// answered by the parser that called it. Returns the nodes, where the end
+/// tag starts, and the template source the nodes index into.
+pub fn active_parse_body(start: usize, until: &[String]) -> Option<(Vec<TokenTree>, At, String)> {
+    let pointer = ACTIVE_PARSER.get();
+    if pointer.is_null() {
+        return None;
+    }
+    // SAFETY: `with_active` set the pointer from a live `&mut Parser` that is
+    // not used again until its call returns, and this runs inside that call
+    // on the same thread.
+    let parser = unsafe { &mut *pointer.cast::<Parser<'static, 'static>>() };
+    let (nodes, end) = parser.parse_body(start, until).ok()?;
+    Some((nodes, end, parser.template.0.to_string()))
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent parser switches, not one state"
+)]
 pub struct Parser<'t, 'py> {
     py: Python<'py>,
     template: TemplateString<'t>,
@@ -299,6 +325,12 @@ pub struct Parser<'t, 'py> {
     compiler_loads: Vec<At>,
     registered_compilers: Option<HashMap<String, Bound<'py, PyAny>>>,
     mixed_compilers: Option<bool>,
+    /// the native block tags being parsed, for `command_stack`.
+    pub(crate) block_stack: Vec<(String, At)>,
+    pub(crate) block_floor: usize,
+    last_block: Option<(String, At)>,
+    /// whether the node list being parsed has a non-text node.
+    pub(crate) nontext: bool,
 }
 
 impl<'t, 'py> Parser<'t, 'py> {
@@ -337,6 +369,10 @@ impl<'t, 'py> Parser<'t, 'py> {
             compiler_loads: Vec::new(),
             registered_compilers: None,
             mixed_compilers: None,
+            block_stack: Vec::new(),
+            block_floor: 0,
+            last_block: None,
+            nontext: false,
         }
     }
 
@@ -376,6 +412,10 @@ impl<'t, 'py> Parser<'t, 'py> {
             compiler_loads: Vec::new(),
             registered_compilers: None,
             mixed_compilers: None,
+            block_stack: Vec::new(),
+            block_floor: 0,
+            last_block: None,
+            nontext: false,
         }
     }
 
@@ -430,6 +470,108 @@ impl<'t, 'py> Parser<'t, 'py> {
         self.parse_nodes()
     }
 
+    /// go on parsing `source`, which matches the template up to
+    /// where a compiler stopped. Leaked: a real version would own it.
+    pub(crate) fn replace_source(&mut self, source: String) {
+        let source: &'t str = Box::leak(source.into_boxed_str());
+        self.template = TemplateString(source);
+        self.lexer = Lexer::new(self.template)
+            .with_modern_raw_blocks(self.engine.django_series >= (6, 2))
+            .with_multiline_tags(self.engine.multiline_tags());
+    }
+
+    /// The template as parsed, which a compiler may have changed.
+    pub fn source(&self) -> &'t str {
+        self.template.0
+    }
+
+    /// `{% cycle name %}` for a cycle that a custom compiler made
+    /// with Django's own cycle compiler, which is that compiler's node.
+    fn python_named_cycle(&self, parts: &TagParts) -> Option<TokenTree> {
+        let parser = self.compiler_parser.as_ref()?;
+        let spans = self.argument_spans(parts.clone());
+        let [name] = spans.as_slice() else {
+            return None;
+        };
+        let name = self.template.content(*name);
+        if self.named_cycles.contains_key(name) {
+            return None;
+        }
+        let cycles = parser.bind(self.py).getattr("_named_cycle_nodes").ok()?;
+        let node = cycles.get_item(name).ok()?;
+        Some(TokenTree::tag(Tag::PythonNode(PythonNode(Gc::new(
+            node.unbind(),
+        )))))
+    }
+
+    /// run `call`, which may call back into this parser through
+    /// [`active_parse_body`], with this parser as the active one.
+    pub(crate) fn with_active<R>(&mut self, call: impl FnOnce() -> R) -> R {
+        let previous = ACTIVE_PARSER.replace(std::ptr::from_mut(self).cast());
+        let result = call();
+        ACTIVE_PARSER.set(previous);
+        result
+    }
+
+    /// parse the nodes from byte `start` up to the first tag named
+    /// in `until`, for a custom compiler's `parser.parse(until)`. Returns the
+    /// nodes and where that end tag starts, leaving the end tag unread.
+    fn parse_body(
+        &mut self,
+        start: usize,
+        until: &[String],
+    ) -> Result<(Vec<TokenTree>, At), PyParseError> {
+        let entry = self.lexer.clone();
+        let nontext = std::mem::replace(&mut self.nontext, false);
+        let result = self.parse_body_nodes(start, until);
+        self.nontext = nontext;
+        if result.is_err() {
+            self.lexer = entry;
+        }
+        result
+    }
+
+    fn parse_body_nodes(
+        &mut self,
+        start: usize,
+        until: &[String],
+    ) -> Result<(Vec<TokenTree>, At), PyParseError> {
+        let mut nodes = Vec::new();
+        loop {
+            let before = self.lexer.clone();
+            let Some(token) = self.lexer.next() else {
+                return Err(Unimplemented::FullyCustomTag.into());
+            };
+            if token.at.0 < start || token.at.0 < self.skip_until {
+                continue;
+            }
+            let node = match token.token_type {
+                TokenType::Text => TokenTree::Text(Text::new(token.at)),
+                TokenType::Comment => continue,
+                TokenType::Variable => self.parse_variable_output(
+                    token.content(self.template),
+                    token.at,
+                    token.trimmed_at().0,
+                )?,
+                TokenType::Tag => {
+                    let content = token.content(self.template);
+                    let name = content.split_whitespace().next();
+                    if name.is_some_and(|name| until.iter().any(|end| end == name)) {
+                        self.lexer = before;
+                        nodes.shrink_to_fit();
+                        return Ok((nodes, token.at));
+                    }
+                    match self.parse_tag(content, token.at)? {
+                        Either::Left(token_tree) => token_tree,
+                        Either::Right(_) => return Err(Unimplemented::FullyCustomTag.into()),
+                    }
+                }
+            };
+            self.nontext |= !matches!(node, TokenTree::Text(_));
+            nodes.push(node);
+        }
+    }
+
     fn check_extends_first(nodes: &[TokenTree], node: &TokenTree) -> Result<(), PyParseError> {
         if matches!(node.as_tag(), Some(Tag::Extends { .. }))
             && nodes.iter().any(|node| !matches!(node, TokenTree::Text(_)))
@@ -475,6 +617,7 @@ impl<'t, 'py> Parser<'t, 'py> {
                 },
             };
             Self::check_extends_first(&nodes, &node)?;
+            self.nontext |= !matches!(node, TokenTree::Text(_));
             nodes.push(node);
         }
         // A compiled template lives as long as its loader's cache, so give
@@ -484,6 +627,25 @@ impl<'t, 'py> Parser<'t, 'py> {
     }
 
     fn parse_until(
+        &mut self,
+        until: Vec<EndTagType>,
+        start: Cow<'static, str>,
+        start_at: At,
+    ) -> Result<(Vec<TokenTree>, EndTag), PyParseError> {
+        // A later branch of a tag (`else`, `empty`) is still that tag.
+        let entry = match (&*start, self.last_block.take()) {
+            ("else" | "elif" | "empty", Some(opening)) => opening,
+            _ => (start.to_string(), start_at),
+        };
+        self.block_stack.push(entry);
+        let nontext = std::mem::replace(&mut self.nontext, false);
+        let result = self.parse_until_nodes(until, start, start_at);
+        self.nontext = nontext;
+        self.last_block = self.block_stack.pop();
+        result
+    }
+
+    fn parse_until_nodes(
         &mut self,
         until: Vec<EndTagType>,
         start: Cow<'static, str>,
@@ -529,6 +691,7 @@ impl<'t, 'py> Parser<'t, 'py> {
                 },
             };
             Self::check_extends_first(&nodes, &node)?;
+            self.nontext |= !matches!(node, TokenTree::Text(_));
             nodes.push(node);
         }
         Err(ParseError::MissingEndTag {
@@ -913,7 +1076,10 @@ impl<'t, 'py> Parser<'t, 'py> {
             "templatetag" => Either::Left(TokenTree::tag(Tag::TemplateTag(
                 lex_templatetag(self.template, tag.parts).map_err(ParseError::from)?,
             ))),
-            "cycle" => Either::Left(TokenTree::tag(Tag::Cycle(self.parse_cycle(tag.parts)?))),
+            "cycle" => match self.python_named_cycle(&tag.parts) {
+                Some(node) => Either::Left(node),
+                None => Either::Left(TokenTree::tag(Tag::Cycle(self.parse_cycle(tag.parts)?))),
+            },
             tag_name => return self.parse_external_tag(tag_name, at, tag.parts),
         })
     }

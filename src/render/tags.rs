@@ -721,7 +721,13 @@ impl Render for Tag {
                 rendered
             }
             Self::Block { name, nodes } => {
-                if let Some(blocks) = &context.python_blocks {
+                // A native child's override is in the native block stack,
+                // which Django's block context doesn't hold.
+                if let Some(blocks) = context
+                    .python_blocks
+                    .as_ref()
+                    .filter(|_| !context.inheritance_blocks.contains_key(name))
+                {
                     let value = blocks
                         .bind(py)
                         .get_item(name)?
@@ -805,7 +811,13 @@ impl Render for Tag {
                 Cow::Owned(context.render_partial(py, &body)?.into_owned())
             }
             Self::Block { name, nodes } => {
-                if let Some(blocks) = &context.python_blocks {
+                // A native child's override is in the native block stack,
+                // which Django's block context doesn't hold.
+                if let Some(blocks) = context
+                    .python_blocks
+                    .as_ref()
+                    .filter(|_| !context.inheritance_blocks.contains_key(name))
+                {
                     Cow::Owned(
                         blocks
                             .bind(py)
