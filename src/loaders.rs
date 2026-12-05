@@ -498,6 +498,28 @@ impl Lookup {
         }
     }
 
+    /// `into_template` for a lookup whose loader sits at `prefix` among the
+    /// engine's loaders. A custom tag compiler sees the whole path while the
+    /// template compiles; the template keeps its path relative to `prefix`.
+    pub fn into_template_at(
+        mut self,
+        py: Python<'_>,
+        template_name: &str,
+        engine: Gc<Engine>,
+        prefix: &[usize],
+    ) -> PyResult<Template> {
+        let compiling = matches!(self, Self::Source { .. });
+        if compiling {
+            self.loader_path_mut().splice(0..0, prefix.iter().copied());
+        }
+        let mut template = self.into_template(py, template_name, engine)?;
+        if compiling {
+            let relative = template.loader_path[prefix.len()..].to_vec();
+            template.set_loader_path(relative);
+        }
+        Ok(template)
+    }
+
     pub fn into_template(
         self,
         py: Python<'_>,
@@ -510,11 +532,7 @@ impl Lookup {
                 contents,
                 path,
                 loader_path,
-            } => {
-                let mut template = Template::new(py, &contents, path, template_name, engine)?;
-                template.set_loader_path(loader_path);
-                Ok(template)
-            }
+            } => Template::new_loaded(py, &contents, path, template_name, engine, loader_path),
         }
     }
 }

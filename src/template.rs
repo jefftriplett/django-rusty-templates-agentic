@@ -136,7 +136,8 @@ pub mod django_rusty_templates {
     }
 
     #[derive(Clone)]
-    #[pyclass(frozen, skip_from_py_object)]
+    // Named as each of Django's loader classes is.
+    #[pyclass(name = "Loader", frozen, skip_from_py_object)]
     struct LoaderView {
         engine: Gc<Engine>,
         path: Vec<usize>,
@@ -391,7 +392,12 @@ pub mod django_rusty_templates {
                 Lookup::Cached(template) => template,
                 // Compile without the loader lock, as the engine's `get_template` does.
                 source @ Lookup::Source { .. } => {
-                    let template = source.into_template(py, &template_name, self.engine.clone())?;
+                    let template = source.into_template_at(
+                        py,
+                        &template_name,
+                        self.engine.clone(),
+                        &self.path,
+                    )?;
                     self.with_loader(py, |loader| {
                         loader.cache_template(py, &template_name, &template, &self.engine)
                     })?;
@@ -913,7 +919,8 @@ pub mod django_rusty_templates {
         // from this engine, so the loaders must be unlocked while it runs.
         drop(loaders);
         if let Some((index, lookup)) = found {
-            let mut template = lookup.into_template(py, &template_name, engine.clone())?;
+            let mut template =
+                lookup.into_template_at(py, &template_name, engine.clone(), &[index])?;
             let mut loaders = engine
                 .template_loaders
                 .lock_py_attached(py)
@@ -2027,6 +2034,19 @@ pub mod django_rusty_templates {
             template_name: Option<String>,
             engine: Gc<Engine>,
         ) -> PyResult<Self> {
+            Self::compile_loaded(py, template, filename, template_name, engine, Vec::new())
+        }
+
+        /// `compile` for a template a loader found, at `loader_path`. A
+        /// custom tag compiler can then read `parser.origin.loader`.
+        fn compile_loaded(
+            py: Python<'_>,
+            template: &str,
+            filename: Option<PathBuf>,
+            template_name: Option<String>,
+            engine: Gc<Engine>,
+            loader_path: Vec<usize>,
+        ) -> PyResult<Self> {
             let mut parser = Parser::new(
                 py,
                 TemplateString(template),
@@ -2036,6 +2056,13 @@ pub mod django_rusty_templates {
             parser.warning_origin = filename
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned());
+            if !loader_path.is_empty() {
+                let loader = LoaderView {
+                    engine: engine.clone(),
+                    path: loader_path.clone(),
+                };
+                parser.loader = Some(Py::new(py, loader)?.into_any());
+            }
             let mut python_renderer = None;
             let parsed = parser.parse();
             let nodes = match parsed {
@@ -2100,7 +2127,7 @@ pub mod django_rusty_templates {
                 template: Arc::from(parser.source()),
                 filename,
                 template_name,
-                loader_path: Vec::new(),
+                loader_path,
                 caches: TemplateCaches::new(partial_data),
                 python_renderer,
                 has_inheritance: Self::nodes_have_inheritance(&nodes),
@@ -2126,6 +2153,25 @@ pub mod django_rusty_templates {
                 Some(filename),
                 Some(template_name.to_string()),
                 engine,
+            )
+        }
+
+        /// A template a loader found at `loader_path`.
+        pub fn new_loaded(
+            py: Python<'_>,
+            template: &str,
+            filename: PathBuf,
+            template_name: &str,
+            engine: Gc<Engine>,
+            loader_path: Vec<usize>,
+        ) -> PyResult<Self> {
+            Self::compile_loaded(
+                py,
+                template,
+                Some(filename),
+                Some(template_name.to_string()),
+                engine,
+                loader_path,
             )
         }
 

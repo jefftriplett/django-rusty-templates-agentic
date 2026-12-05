@@ -25,11 +25,11 @@ class NativeBodyNode(Node):
 
 
 class CompilerParser(Parser):
-    def __init__(self, source, engine, filename=None, template_name=None):
+    def __init__(self, source, engine, filename=None, template_name=None, loader=None):
         self.source = source
         self.engine = engine
         self.end = 0
-        self.origin = Origin(filename or "<unknown source>", template_name)
+        self.origin = Origin(filename or "<unknown source>", template_name, loader)
         self._tokens = []
         self._snapshot = None
         self._lexed_to = 0
@@ -136,7 +136,7 @@ class CompilerParser(Parser):
         return token
 
     def parse(self, parse_until=None):
-        # the body a compiler asks for is parsed by Rust, not by
+        # The body a compiler asks for is parsed by Rust, not by
         # Django's parser, so it renders natively.
         if parse_until:
             start = self._tokens[-1]._rusty_start if self._tokens else self._lexed_to

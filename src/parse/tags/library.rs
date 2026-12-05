@@ -422,6 +422,7 @@ impl<'py> Parser<'_, 'py> {
                     },
                     self.warning_origin.as_deref(),
                     self.origin,
+                    self.loader.as_ref(),
                 ))?;
             for span in &self.compiler_loads {
                 parser.call_method1("load", (self.template.content(*span),))?;

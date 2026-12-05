@@ -271,7 +271,7 @@ pub enum Source {
 }
 
 thread_local! {
-    /// the parser whose custom compiler is running on this thread.
+    /// The parser whose custom compiler is running on this thread.
     static ACTIVE_PARSER: std::cell::Cell<*mut ()> =
         const { std::cell::Cell::new(std::ptr::null_mut()) };
 }
@@ -329,8 +329,10 @@ pub struct Parser<'t, 'py> {
     pub(crate) block_stack: Vec<(String, At)>,
     pub(crate) block_floor: usize,
     last_block: Option<(String, At)>,
-    /// whether the node list being parsed has a non-text node.
+    /// Whether the node list being parsed has a non-text node.
     pub(crate) nontext: bool,
+    /// The loader that found this template, for `parser.origin.loader`.
+    pub loader: Option<Py<PyAny>>,
 }
 
 impl<'t, 'py> Parser<'t, 'py> {
@@ -373,6 +375,7 @@ impl<'t, 'py> Parser<'t, 'py> {
             block_floor: 0,
             last_block: None,
             nontext: false,
+            loader: None,
         }
     }
 
@@ -416,6 +419,7 @@ impl<'t, 'py> Parser<'t, 'py> {
             block_floor: 0,
             last_block: None,
             nontext: false,
+            loader: None,
         }
     }
 
