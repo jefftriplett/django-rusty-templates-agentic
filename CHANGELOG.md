@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+In a template with a custom node, loops that use `cycle`, `now`, `firstof`, `url`, plain simple tags and similar tags now run on native scopes, and Django's own filters stay native after an isolated custom tag: a 50-row loop with `cycle` drops from 43 µs to 16 µs. ([#474](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/474))
+
 ## 2026.12.1
 
 A loaded library that registers a built-in tag name such as `now` or `url` now replaces the built-in, `{% lorem ... random %}` follows `random.seed()`, and `wordcount` splits on U+001C to U+001F, all as in Django. ([#463](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/463))
