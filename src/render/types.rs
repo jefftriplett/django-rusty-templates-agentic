@@ -18,7 +18,7 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::{MutexExt, PyOnceLock};
 use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyString, PyTuple, PyType};
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use super::common::interned_name;
 use super::dateformat::localize_datetime;
@@ -246,7 +246,8 @@ pub struct Context {
     django_context_base: RefCell<Option<Py<PyDict>>>,
     django_context_changes: HashSet<String>,
     pub string_if_invalid: String,
-    names: Vec<HashSet<String>>,
+    // Checked on every variable read of a loop on native scopes.
+    names: Vec<FxHashSet<String>>,
     include_cache: HashMap<(CycleId, IncludeTemplateKey), Gc<Template>>,
     pub(crate) cycle_indices: HashMap<CycleId, usize>,
     changed_states: Vec<HashMap<CycleId, Py<PyAny>>>,
@@ -925,7 +926,7 @@ impl Context {
     pub fn push_variable(&mut self, name: String, value: Bound<'_, PyAny>, index: usize) {
         let replace = index != 0;
         if !replace {
-            let mut names_set = HashSet::new();
+            let mut names_set = FxHashSet::default();
             names_set.insert(name.clone());
             self.names.push(names_set);
             self.note_loop_scope(false);
@@ -1026,7 +1027,7 @@ impl Context {
         py: Python<'py>,
         values: impl IntoIterator<Item = (&'a str, Bound<'py, PyAny>)>,
     ) -> PyResult<()> {
-        self.names.push(HashSet::new());
+        self.names.push(FxHashSet::default());
         for (name, value) in values {
             if let Some(live) = &self.formatting_context {
                 live.bind(py).set_item(name, &value)?;
