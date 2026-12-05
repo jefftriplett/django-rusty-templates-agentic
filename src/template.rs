@@ -769,9 +769,19 @@ pub mod django_rusty_templates {
         pub allow_multiline_tags: bool,
         loaded_context_processors: Vec<Py<PyAny>>,
         pub libraries: HashMap<String, Py<PyAny>>,
-        /// Compilers the `isolated_tags` option opts in, as if each set
+        pub isolation: Isolation,
+    }
+
+    /// The `isolated_tags` engine option.
+    #[derive(Debug)]
+    pub enum Isolation {
+        /// The compilers a mapping opts in, as if each set
         /// `rusty_isolated_compiler`.
-        pub isolated_compilers: Vec<Py<PyAny>>,
+        Named(Vec<Py<PyAny>>),
+        /// `"auto"`: every custom compiler is tried as isolated, and a
+        /// compiler that does something the isolated parser can't reproduce
+        /// sends its template back to Django's parser.
+        Auto,
     }
 
     impl Trace for Engine {
@@ -780,7 +790,9 @@ pub mod django_rusty_templates {
             self.template_builtins.trace(visit)?;
             self.loaded_context_processors.trace(visit)?;
             self.libraries.trace(visit)?;
-            self.isolated_compilers.trace(visit)?;
+            if let Isolation::Named(compilers) = &self.isolation {
+                compilers.trace(visit)?;
+            }
             // GC can run during a Python callback while this lock is held.
             // Omit the busy cache for this collection instead of deadlocking.
             if let Ok(loaders) = self.template_loaders.try_lock() {
@@ -895,7 +907,7 @@ pub mod django_rusty_templates {
                 django_series: (5, 2),
                 allow_multiline_tags: true,
                 loaded_context_processors: Vec::new(),
-                isolated_compilers: Vec::new(),
+                isolation: Isolation::Named(Vec::new()),
                 libraries: HashMap::new(),
             }
         }
@@ -1205,13 +1217,25 @@ pub mod django_rusty_templates {
                         .map(Bound::unbind)
                 })
                 .collect::<PyResult<Vec<_>>>()?;
-            let isolated_compilers = match isolated_tags {
-                None => Vec::new(),
-                Some(isolated_tags) => isolated_compilers(
-                    &isolated_tags,
-                    &libraries,
-                    builtins.iter().zip(&template_builtins),
-                )?,
+            let isolation = match isolated_tags {
+                None => Isolation::Named(Vec::new()),
+                Some(isolated_tags) => {
+                    if let Ok(value) = isolated_tags.cast::<PyString>() {
+                        if value.to_str()? != "auto" {
+                            return Err(ImproperlyConfigured::new_err(
+                                "isolated_tags must be \"auto\" or a mapping from a template \
+                                 library to a list of its tag names.",
+                            ));
+                        }
+                        Isolation::Auto
+                    } else {
+                        Isolation::Named(isolated_compilers(
+                            &isolated_tags,
+                            &libraries,
+                            builtins.iter().zip(&template_builtins),
+                        )?)
+                    }
+                }
             };
             let version = py.import("django")?.getattr("VERSION")?;
             let django_series = (
@@ -1251,7 +1275,7 @@ pub mod django_rusty_templates {
                 autoescape,
                 loaded_context_processors,
                 libraries,
-                isolated_compilers,
+                isolation,
             };
             Ok(Self {
                 engine: Gc::new(engine),

@@ -318,3 +318,38 @@ are checked before compilation so the opted-in compiler isn't called twice.
 compilers. Explicit `.nodelist` inspection of a complex template still parses a
 separate Django tree and may invoke compilers again; its nodes are distinct from
 the nodes used for rendering. Rendering never requests this inspection tree.
+
+#### Trying every compiler: `"isolated_tags": "auto"`
+
+Instead of listing tags, a project can ask the engine to try every custom
+compiler as isolated:
+
+```python
+"OPTIONS": {"isolated_tags": "auto"},
+```
+
+It is off by default. With it, a compiler nobody opted in is watched while it
+runs, and its template goes back to Django's parser when the compiler:
+
+- reads `parser.command_stack`, which lacks the enclosing native block tags;
+- reads `parser.origin.loader`;
+- replaces `parser.tokens`, reorders it, adds a token of its own, or changes
+  the contents of a token it leaves for the rest of the template;
+- returns an `ExtendsNode`, a `BlockNode` or a `must_be_first` node, or calls
+  Django's `block` or `cycle` compiler under another tag name;
+- registers a compiler under a built-in tag's name, or one that sets
+  `rusty_requires_full_parser`.
+
+A template that uses a tag whose compiler sets `rusty_requires_full_parser`
+isn't tried at all.
+
+Going back to Django's parser compiles the template again, so every custom
+compiler that already ran for it runs a second time. A compiler that counts its
+calls or fills a registry at compile time will see both. The watch can't see a
+compiler that learns about the rest of the template some other way, such as a
+module-level variable set by an earlier tag, and it checks compilation only: a
+tag whose node renders differently outside Django's parser isn't detected.
+Compare your pages with and without the option before relying on it.
+`scripts/survey_templates.py --try-auto` reports which of a package's
+templates stay native with it.
+
