@@ -1,0 +1,235 @@
+"""A template with a Python node renders against a live Django `Context`
+(#456). Loops whose bodies can't hand that context to Python still run on
+native scopes, and Django's own filters stay native after an isolated tag.
+Each template renders the same through Django."""
+
+import sys
+from types import ModuleType
+
+import pytest
+from django.template import Context, Engine as DjangoEngine, Library, Node
+from django.template import context as django_context
+from django.template import defaultfilters
+
+from django_rusty_templates import Engine
+
+MODULE = "rusty_live_render_tags"
+LIBRARIES = {
+    "live": MODULE,
+    "static": "django.templatetags.static",
+    "i18n": "django.templatetags.i18n",
+}
+LOAD = "{% load live static i18n %}{% opaque %}"
+STASH = {}
+
+
+class OpaqueNode(Node):
+    def render(self, context):
+        return "[opaque]"
+
+
+class StashNode(Node):
+    """Keeps the context where a later Python call can find it."""
+
+    def render(self, context):
+        STASH["context"] = context
+        return ""
+
+
+def build_library():
+    register = Library()
+
+    def opaque(parser, token):
+        return OpaqueNode()
+
+    opaque.rusty_isolated_compiler = True
+    register.tag("opaque", opaque)
+
+    def stash(parser, token):
+        return StashNode()
+
+    stash.rusty_isolated_compiler = True
+    register.tag("stash", stash)
+
+    @register.simple_tag
+    def shout(value):
+        return str(value).upper()
+
+    @register.simple_tag
+    def peek(name):
+        context = STASH.get("context")
+        return "-" if context is None else str(context.get(name))
+
+    @register.simple_tag(takes_context=True)
+    def seen(context, name):
+        return str(context.get(name))
+
+    @register.filter
+    def lower(value):
+        return f"custom({value})"
+
+    return register
+
+
+@pytest.fixture(autouse=True)
+def library(monkeypatch):
+    module = ModuleType(MODULE)
+    module.register = build_library()
+    monkeypatch.setitem(sys.modules, MODULE, module)
+    STASH.clear()
+    yield
+    STASH.clear()
+
+
+def values():
+    return {
+        "rows": [
+            {"name": "<a>", "n": 3, "kind": "x"},
+            {"name": "b & c", "n": 0, "kind": "x"},
+            {"name": "d", "n": 7, "kind": "y"},
+        ],
+        "csrf_token": "token",
+        "x": "outer",
+    }
+
+
+LOOPS = [
+    "{% now 'Y' as x %}{{ x|length }}{% now 'Y' %}",
+    "{% firstof row.missing row.name %}{% firstof row.n 'none' as x %}{{ x }}",
+    "{% widthratio row.n 7 100 %}{% widthratio row.n 7 100 as x %}[{{ x }}]",
+    "{% csrf_token %}",
+    "{% cycle 'a' 'b' %}{{ row.n }}{% cycle 'c' 'd' 'e' %}",
+    "{% cycle 'a' 'b' %}{% if row.n %}{% resetcycle %}{% endif %}",
+    "{% cycle 'a' 'b' as x %}{{ x }}{% cycle x %}",
+    "{% cycle 'a' 'b' as x silent %}{{ x }}",
+    "{% ifchanged row.kind %}{{ row.kind }}{% else %}same{% endifchanged %}",
+    "{% ifchanged %}{{ row.kind }}{% endifchanged %}{{ row.n }}",
+    "{% shout row.name %}{% shout row.name as x %}{{ x }}",
+    "{% seen 'row' %}{{ row.n }}",
+    "{% static 'a.css' %}{% static row.name as x %}{{ x }}",
+    "{% get_static_prefix as x %}{{ x }}{{ row.n }}",
+    "{% translate 'Yes' %}{% translate row.name %}{% translate 'No' as x %}{{ x }}",
+    "{% with y=row.name %}{% now 'Y' as x %}{{ y }}{{ x|length }}{% endwith %}{{ x }}",
+    "{% for other in rows %}{% cycle 'a' 'b' %}{% shout other.n %}{% endfor %}",
+    "{{ row.name|lower }}{{ row.name|upper|length }}{{ forloop.counter }}",
+]
+
+
+@pytest.mark.parametrize("body", LOOPS)
+@pytest.mark.parametrize("wrap", ["dict", "context"])
+def test_loop_bodies_beside_a_python_node(body, wrap):
+    source = (
+        LOAD
+        + "{{ x }}{% for row in rows %}"
+        + body
+        + "{% empty %}none{% endfor %}{{ x }}{% opaque %}"
+        + "{% regroup rows by kind as groups %}{% for group in groups %}"
+        + "{{ group.grouper }}{{ group.list|length }}{% endfor %}"
+    )
+    outputs = []
+    for engine_class in (DjangoEngine, Engine):
+        template = engine_class(libraries=LIBRARIES).from_string(source)
+        if wrap == "context" or engine_class is DjangoEngine:
+            outputs.append(template.render(Context(values())))
+        else:
+            outputs.append(template.render(values()))
+    assert outputs[1] == outputs[0]
+
+
+def test_python_that_kept_the_context_still_sees_the_loop():
+    source = (
+        "{% load live %}{% stash %}{% for row in rows %}{% peek 'row' %}"
+        "{% now 'Y' as x %}{% peek 'x' %}{% endfor %}{% peek 'row' %}"
+    )
+    django = (
+        DjangoEngine(libraries=LIBRARIES).from_string(source).render(Context(values()))
+    )
+    STASH.clear()
+    rusty = Engine(libraries=LIBRARIES).from_string(source).render(values())
+    assert "&#x27;d&#x27;" in django
+    assert rusty == django
+
+
+def python_calls(render, names):
+    """How often Python functions with these names ran during `render()`."""
+    calls = []
+
+    def profile(frame, event, arg):
+        if event == "call" and frame.f_code.co_name in names:
+            calls.append(frame.f_code.co_name)
+
+    sys.setprofile(profile)
+    try:
+        output = render()
+    finally:
+        sys.setprofile(None)
+    return output, calls
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "{% cycle 'a' 'b' %}{{ row.n }}",
+        "{% now 'Y' as x %}{% firstof row.n 'z' %}{% widthratio row.n 7 100 %}",
+        "{% shout row.name %}{% static 'a.css' %}{% translate 'Yes' %}",
+        "{% ifchanged row.kind %}{{ row.kind }}{% endifchanged %}{% csrf_token %}",
+    ],
+)
+def test_loop_runs_on_native_scopes(body):
+    source = LOAD + "{% for row in rows %}" + body + "{% endfor %}"
+    template = Engine(libraries=LIBRARIES).from_string(source)
+    expected = (
+        DjangoEngine(libraries=LIBRARIES).from_string(source).render(Context(values()))
+    )
+    assert django_context.BaseContext.push.__code__.co_name == "push"
+    output, calls = python_calls(lambda: template.render(values()), {"push"})
+    assert output == expected
+    # The loop adds no layer to the Django Context.
+    assert calls.count("push") == python_calls(
+        lambda: Engine(libraries=LIBRARIES).from_string(LOAD).render(values()),
+        {"push"},
+    )[1].count("push")
+
+
+def test_named_cycle_loop_stays_on_the_django_context():
+    source = LOAD + "{% for row in rows %}{% cycle 'a' 'b' as x %}{% endfor %}{{ x }}"
+    template = Engine(libraries=LIBRARIES).from_string(source)
+    baseline = Engine(libraries=LIBRARIES).from_string(LOAD)
+    expected = (
+        DjangoEngine(libraries=LIBRARIES).from_string(source).render(Context(values()))
+    )
+    output, calls = python_calls(lambda: template.render(values()), {"push"})
+    # The named cycle writes to the `x` outside the loop.
+    assert output == expected == "[opaque]abaa"
+    _, base = python_calls(lambda: baseline.render(values()), {"push"})
+    assert len(calls) > len(base)
+
+
+def test_stock_filters_stay_native_after_an_isolated_tag():
+    source = (
+        "{% load live static %}{% opaque %}{% for row in rows %}"
+        "{{ row.name|upper|title }}{{ row.n|add:1|default:'x' }}{% endfor %}"
+    )
+    template = Engine(libraries=LIBRARIES).from_string(source)
+    expected = (
+        DjangoEngine(libraries=LIBRARIES).from_string(source).render(Context(values()))
+    )
+    names = {
+        defaultfilters.upper.__wrapped__.__code__.co_name,
+        defaultfilters.title.__wrapped__.__code__.co_name,
+        defaultfilters.add.__code__.co_name,
+        defaultfilters.default.__code__.co_name,
+    }
+    output, calls = python_calls(lambda: template.render(values()), names)
+    assert output == expected
+    assert calls == []
+
+
+def test_library_filter_still_replaces_a_stock_one_after_an_isolated_tag():
+    source = "{% load live %}{% opaque %}{{ x|lower }}{{ x|upper }}"
+    outputs = [
+        engine_class(libraries=LIBRARIES).from_string(source).render(Context(values()))
+        for engine_class in (DjangoEngine, Engine)
+    ]
+    assert outputs[0] == "[opaque]custom(outer)OUTER"
+    assert outputs[1] == outputs[0]
