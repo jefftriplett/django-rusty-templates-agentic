@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2026.12.1
+
 A loaded library that registers a built-in tag name such as `now` or `url` now replaces the built-in, `{% lorem ... random %}` follows `random.seed()`, and `wordcount` splits on U+001C to U+001F, all as in Django. ([#463](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/463))
 
 25 built-in filters no longer call Django's Python filter for missing variables and `None`, for QuerySets and generators, or for model instances, lazy translations and `Decimal`s. An `is_safe` string filter given safe data that isn't a string now marks its result safe, as Django does. ([#464](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/464))
@@ -13,6 +15,8 @@ Security: `truncatechars_html` escapes text that ends exactly at its limit. Befo
 On Django 6.0 and later, `urlize` builds `www.` and bare-domain links natively and repeats Django's deprecation warning. `truncatechars_html` and `truncatewords_html` handle every named character reference and `&` in attribute values without calling Django. ([#468](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/468))
 
 On Django 6.1 and later, compiling a template that uses a custom compile function takes about half as long (98 µs → 57 µs in the benchmark), the same as on 5.2. ([#469](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/469))
+
+With an unmarked custom tag in a template, Rust now renders `with`, `autoescape`, `spaceless`, `filter`, `firstof`, `now`, `csrf_token`, `widthratio`, `templatetag`, `static`, `translate` and `blocktranslate` instead of calling Django's nodes, which makes those renders 2.6 to 5.4 times faster than Django. A named `{% cycle %}` reused in such a template now advances as in Django. ([#472](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/472))
 
 ## 2026.11.6
 
