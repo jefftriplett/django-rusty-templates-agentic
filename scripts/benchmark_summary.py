@@ -68,6 +68,31 @@ TEMPLATES = {
         "<td>{{ row.name|title }}</td><td>{{ row.email|lower }}</td>"
         "<td>{{ row.balance|floatformat:2 }}</td></tr>{% endfor %}</table>"
     ),
+    # Values a filter can't treat as plain text or numbers.
+    "blank_values.html": (
+        "{% for row in rows %}<td>{{ row.missing|floatformat:2 }}</td>"
+        "<td>{{ row.nothing|filesizeformat }}</td><td>{{ row.nothing|date:'Y-m-d' }}</td>"
+        "<td>{{ row.owner|truncatechars:12 }}</td>{% endfor %}"
+    ),
+    "iterables.html": (
+        "<p>{{ lazy_rows|safeseq|join:', ' }}</p><ul>{{ lazy_rows|unordered_list }}</ul>"
+        "{{ lazy_rows|length }}{{ lazy_rows|first }}{{ lazy_rows|slice:':3'|join:'/' }}"
+    ),
+    "truncate_html.html": (
+        "{% for row in rows %}<div>{{ row.html|truncatewords_html:6 }}</div>"
+        "<div>{{ row.html|truncatechars_html:30 }}</div>{% endfor %}"
+    ),
+    "mixed_builtins.html": (
+        "{% load bench %}{% opaque %}{% for row in rows %}{% with name=row.name %}"
+        "<tr><td>{% firstof row.note name %}</td><td>{% widthratio forloop.counter 200 100 %}%</td>"
+        "{% spaceless %}<td> <b>{{ name|title }}</b> </td>{% endspaceless %}</tr>"
+        "{% endwith %}{% endfor %}"
+    ),
+    "isolated.html": (
+        "{% load bench %}{% isolated %}<table>{% for row in rows %}"
+        "<tr class=\"{% cycle 'odd' 'even' %}\"><td>{{ row.name|title }}</td>"
+        "<td>{{ row.email|lower }}</td><td>{% badge row.name %}</td></tr>{% endfor %}</table>"
+    ),
 }
 
 SCENARIOS = [
@@ -83,6 +108,23 @@ SCENARIOS = [
     ("custom simple_tag per row", "simple_tags.html", "Python tag calls"),
     ("custom filter per row", "custom_filters.html", "Python filter calls"),
     ("mixed template", "mixed.html", "one custom Node tag, rest native"),
+    (
+        "filters on blank values and objects",
+        "blank_values.html",
+        "None, missing, objects",
+    ),
+    ("filters on a lazy iterable", "iterables.html", "an iterable that isn't a list"),
+    ("HTML truncation", "truncate_html.html", "links and character references"),
+    (
+        "mixed template with built-in tags",
+        "mixed_builtins.html",
+        "with, firstof, spaceless beside a custom Node tag",
+    ),
+    (
+        "isolated custom tag",
+        "isolated.html",
+        "an opted-in custom Node tag, then a loop",
+    ),
 ]
 
 
@@ -106,6 +148,12 @@ def bench_library():
     @library.tag
     def opaque(parser, token):
         return OpaqueNode()
+
+    def isolated(parser, token):
+        return OpaqueNode()
+
+    isolated.rusty_isolated_compiler = True
+    library.tag("isolated", isolated)
 
     module = ModuleType("benchmark_summary_tags")
     module.register = library
@@ -132,6 +180,25 @@ class Person:
     def get_display(self):
         return self.full_name.upper()
 
+    def __str__(self):
+        return self.full_name
+
+
+class LazyRows:
+    """An iterable with a length that isn't a list, as a QuerySet is."""
+
+    def __init__(self, items):
+        self.items = items
+
+    def __iter__(self):
+        return iter(self.items)
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, index):
+        return self.items[index]
+
 
 def context():
     rows = [
@@ -142,6 +209,12 @@ def context():
             "balance": Decimal(i) * Decimal("10.125"),
             "note": "" if i % 3 else f"note about person {i} that is long",
             "active": i % 2 == 0,
+            "nothing": None,
+            "owner": Person(i),
+            "html": (
+                f'<p>Person {i} &amp; <a href="/p/{i}/?a=1&b=2">their <b>profile</b></a>'
+                " &mdash; joined &copy; 2020, caf&eacute; owner</p>"
+            ),
         }
         for i in range(ROWS)
     ]
@@ -150,6 +223,7 @@ def context():
         "subtitle": "<b>Welcome</b>",
         "rows": rows,
         "people": [Person(i) for i in range(ROWS)],
+        "lazy_rows": LazyRows([f"item <{i}>" for i in range(ROWS)]),
         "links": [{"url": f"/{i}/", "label": f"Link {i}"} for i in range(8)],
         "year": 2026,
     }

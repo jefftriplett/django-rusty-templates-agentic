@@ -1,0 +1,212 @@
+{
+  "python": "3.15.0",
+  "platform": "macOS-26.4.1-arm64-arm-64bit-Mach-O",
+  "django": "5.2.20",
+  "rusty_version": "2026.11.2",
+  "rows": 200,
+  "number": 50,
+  "repeat": 7,
+  "results": [
+    {
+      "mode": "warm, cached loader",
+      "scenario": "tiny template",
+      "shows": "per-render overhead",
+      "django_us": 4.8,
+      "rusty_us": 0.8,
+      "speedup": 5.88
+    },
+    {
+      "mode": "warm, cached loader",
+      "scenario": "table with filters",
+      "shows": "200 rows of native filters",
+      "django_us": 5558.6,
+      "rusty_us": 343.5,
+      "speedup": 16.18
+    },
+    {
+      "mode": "warm, cached loader",
+      "scenario": "inheritance and includes",
+      "shows": "extends, blocks, 20 includes",
+      "django_us": 188.8,
+      "rusty_us": 18.7,
+      "speedup": 10.07
+    },
+    {
+      "mode": "warm, cached loader",
+      "scenario": "model-style objects",
+      "shows": "Python properties and methods",
+      "django_us": 1580.5,
+      "rusty_us": 132.1,
+      "speedup": 11.97
+    },
+    {
+      "mode": "warm, cached loader",
+      "scenario": "tiny template, 30 context keys",
+      "shows": "context conversion",
+      "django_us": 5.2,
+      "rusty_us": 0.9,
+      "speedup": 6.05
+    },
+    {
+      "mode": "warm, cached loader",
+      "scenario": "tiny template, 100 context keys",
+      "shows": "context conversion",
+      "django_us": 5.2,
+      "rusty_us": 0.8,
+      "speedup": 6.27
+    },
+    {
+      "mode": "warm, cached loader",
+      "scenario": "tiny template, 500 context keys",
+      "shows": "context conversion",
+      "django_us": 5.1,
+      "rusty_us": 0.8,
+      "speedup": 6.08
+    },
+    {
+      "mode": "warm, cached loader",
+      "scenario": "urlize on email addresses",
+      "shows": "links built natively",
+      "django_us": 2673.7,
+      "rusty_us": 128.6,
+      "speedup": 20.79
+    },
+    {
+      "mode": "warm, cached loader",
+      "scenario": "custom simple_tag per row",
+      "shows": "Python tag calls",
+      "django_us": 315.7,
+      "rusty_us": 44.2,
+      "speedup": 7.14
+    },
+    {
+      "mode": "warm, cached loader",
+      "scenario": "custom filter per row",
+      "shows": "Python filter calls",
+      "django_us": 335.5,
+      "rusty_us": 46.6,
+      "speedup": 7.21
+    },
+    {
+      "mode": "warm, cached loader",
+      "scenario": "mixed template",
+      "shows": "one custom Node tag, rest native",
+      "django_us": 1900.7,
+      "rusty_us": 258.3,
+      "speedup": 7.36
+    },
+    {
+      "mode": "warm, cached loader",
+      "scenario": "filters on blank values and objects",
+      "shows": "None, missing, objects",
+      "django_us": 3767.0,
+      "rusty_us": 285.7,
+      "speedup": 13.19
+    },
+    {
+      "mode": "warm, cached loader",
+      "scenario": "filters on a lazy iterable",
+      "shows": "an iterable that isn't a list",
+      "django_us": 314.8,
+      "rusty_us": 28.5,
+      "speedup": 11.03
+    },
+    {
+      "mode": "warm, cached loader",
+      "scenario": "HTML truncation",
+      "shows": "links and character references",
+      "django_us": 8656.3,
+      "rusty_us": 559.6,
+      "speedup": 15.47
+    },
+    {
+      "mode": "warm, cached loader",
+      "scenario": "mixed template with built-in tags",
+      "shows": "with, firstof, spaceless beside a custom Node tag",
+      "django_us": 1603.8,
+      "rusty_us": 401.4,
+      "speedup": 4.0
+    },
+    {
+      "mode": "warm, cached loader",
+      "scenario": "isolated custom tag",
+      "shows": "an opted-in custom Node tag, then a loop",
+      "django_us": 1285.0,
+      "rusty_us": 135.1,
+      "speedup": 9.51
+    },
+    {
+      "mode": "load and render, no cached loader",
+      "scenario": "table with filters",
+      "shows": "200 rows of native filters",
+      "django_us": 5742.0,
+      "rusty_us": 367.5,
+      "speedup": 15.63
+    },
+    {
+      "mode": "load and render, no cached loader",
+      "scenario": "inheritance and includes",
+      "shows": "extends, blocks, 20 includes",
+      "django_us": 414.8,
+      "rusty_us": 77.2,
+      "speedup": 5.38
+    },
+    {
+      "mode": "load and render, no cached loader",
+      "scenario": "mixed template",
+      "shows": "one custom Node tag, rest native",
+      "django_us": 2035.2,
+      "rusty_us": 347.3,
+      "speedup": 5.86
+    },
+    {
+      "mode": "compile only, no cached loader",
+      "scenario": "tiny template",
+      "shows": "per-render overhead",
+      "django_us": 9.9,
+      "rusty_us": 0.9,
+      "speedup": 11.23
+    },
+    {
+      "mode": "compile only, no cached loader",
+      "scenario": "table with filters",
+      "shows": "200 rows of native filters",
+      "django_us": 107.8,
+      "rusty_us": 5.1,
+      "speedup": 21.01
+    },
+    {
+      "mode": "compile only, no cached loader",
+      "scenario": "inheritance and includes",
+      "shows": "extends, blocks, 20 includes",
+      "django_us": 53.3,
+      "rusty_us": 3.2,
+      "speedup": 16.42
+    },
+    {
+      "mode": "compile only, no cached loader",
+      "scenario": "mixed template",
+      "shows": "one custom Node tag, rest native",
+      "django_us": 47.5,
+      "rusty_us": 58.0,
+      "speedup": 0.82
+    },
+    {
+      "mode": "warm, debug=True",
+      "scenario": "table with filters",
+      "shows": "200 rows of native filters",
+      "django_us": 5500.8,
+      "rusty_us": 343.7,
+      "speedup": 16.01
+    },
+    {
+      "mode": "warm, debug=True",
+      "scenario": "mixed template",
+      "shows": "one custom Node tag, rest native",
+      "django_us": 1904.0,
+      "rusty_us": 257.1,
+      "speedup": 7.41
+    }
+  ],
+  "median_warm_speedup": 8.435
+}
