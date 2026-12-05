@@ -18,7 +18,7 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::{MutexExt, PyOnceLock};
 use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyString, PyTuple, PyType};
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use super::common::interned_name;
 use super::dateformat::localize_datetime;
@@ -174,6 +174,24 @@ struct Shadow {
     loops: usize,
 }
 
+/// A loop of a live render, with the layer it added to the Django `Context`.
+#[derive(Debug)]
+struct LiveLoop {
+    /// Set once Python writes to the layer or the `forloop` dict.
+    changed: Arc<std::sync::atomic::AtomicBool>,
+    layer: Py<PyDict>,
+    forloop: Option<Py<PyDict>>,
+    /// The context's `dicts` list the layer was added to, and its length
+    /// with the layer on top.
+    dicts: Py<PyList>,
+    depth: usize,
+    /// The context's instance `__dict__`, which holds its flags.
+    attributes: Option<Py<PyDict>>,
+    /// The scope and loop depths the loop started at.
+    names: usize,
+    loops: usize,
+}
+
 /// Whether the filters of the expression being resolved still apply.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum FilterChain {
@@ -223,6 +241,10 @@ pub struct Context {
     pub formatting_context: Option<Py<PyAny>>,
     // Set while a callback-free loop of a live render runs on native scopes.
     shadow: Option<Shadow>,
+    // The loops of a live render whose layer Rust watches for writes from
+    // Python. While none has been written to, what the loops bound is read
+    // natively instead of from the Django `Context`.
+    live_loops: RefCell<Vec<LiveLoop>>,
     // For a live context this render created, how many references Python
     // might use to reach it once installed (`live::outside_references`).
     // While there are no more, only this render can reach it.
@@ -246,7 +268,8 @@ pub struct Context {
     django_context_base: RefCell<Option<Py<PyDict>>>,
     django_context_changes: HashSet<String>,
     pub string_if_invalid: String,
-    names: Vec<HashSet<String>>,
+    // Checked on every variable read of a loop on native scopes.
+    names: Vec<FxHashSet<String>>,
     include_cache: HashMap<(CycleId, IncludeTemplateKey), Gc<Template>>,
     pub(crate) cycle_indices: HashMap<CycleId, usize>,
     changed_states: Vec<HashMap<CycleId, Py<PyAny>>>,
@@ -384,6 +407,7 @@ impl Context {
             instrument_render: true,
             formatting_context: None,
             shadow: None,
+            live_loops: RefCell::default(),
             live_refs: None,
             live_methods: Cell::new(None),
             number_format: Arc::default(),
@@ -477,6 +501,7 @@ impl Context {
             format_values: self.format_values,
             instrument_render: self.instrument_render,
             formatting_context: self.formatting_context.as_ref().map(|v| v.clone_ref(py)),
+            live_loops: RefCell::default(),
             shadow: self.shadow.as_ref().map(|shadow| Shadow {
                 live: shadow.live.clone_ref(py),
                 names: shadow.names,
@@ -734,6 +759,12 @@ impl Context {
         key: &str,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         if let Some(context) = &self.formatting_context {
+            if key != "forloop"
+                && let Some((names, _)) = self.live_native(py)
+                && self.names[names..].iter().any(|names| names.contains(key))
+            {
+                return Ok(self.get(py, key));
+            }
             let context = context.bind(py);
             let methods = super::live::Methods::cached(&self.live_methods, context)?;
             return super::live::get(context, methods, &interned_name(py, key));
@@ -827,7 +858,92 @@ impl Context {
             .is_some_and(|shadow| whole || self.loops.len() <= shadow.loops + depth)
     }
 
+    /// `context.push()` for a loop of a live render. Returns whether the new
+    /// layer is watched, or `None` when the render isn't live.
+    pub(crate) fn push_live_loop(&mut self, py: Python<'_>) -> PyResult<Option<bool>> {
+        let Some(live) = &self.formatting_context else {
+            return Ok(None);
+        };
+        let live = live.bind(py);
+        let methods = super::live::Methods::cached(&self.live_methods, live)?;
+        if methods.stock()
+            && let Some(dicts) = super::live::dicts(live)?
+        {
+            let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let layer = super::live::WatchedDict::new_in(py, Arc::clone(&changed))?;
+            dicts.append(&layer)?;
+            self.live_loops.get_mut().push(LiveLoop {
+                changed,
+                layer: layer.unbind(),
+                forloop: None,
+                attributes: super::live::attributes(live)?.map(Bound::unbind),
+                depth: dicts.len(),
+                dicts: dicts.unbind(),
+                names: self.names.len(),
+                loops: self.loops.len(),
+            });
+            return Ok(Some(true));
+        }
+        super::live::push(live)?;
+        Ok(Some(false))
+    }
+
+    /// `context.pop()` for the layer `push_live_loop` added.
+    pub(crate) fn pop_live_loop(&mut self, py: Python<'_>, watched: bool) -> PyResult<()> {
+        if watched {
+            self.live_loops.get_mut().pop();
+        }
+        if let Some(live) = &self.formatting_context {
+            super::live::pop(live.bind(py))?;
+        }
+        Ok(())
+    }
+
+    /// The scope depth of the outermost watched loop, when everything bound
+    /// since is still what the Django `Context` shows: Python has written to
+    /// none of the loops' layers, and they are still the top of its `dicts`.
+    fn live_native(&self, py: Python<'_>) -> Option<(usize, usize)> {
+        let loops = self.live_loops.borrow();
+        let (first, last) = (loops.first()?, loops.last()?);
+        self.formatting_context.as_ref()?;
+        if loops
+            .iter()
+            .any(|live| live.changed.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return None;
+        }
+        // A layer Python pushed since would hide the loops' names.
+        let dicts = last.dicts.bind(py);
+        if dicts.len() != last.depth
+            || !dicts
+                .get_item(last.depth - 1)
+                .is_ok_and(|layer| layer.is(last.layer.bind(py)))
+        {
+            return None;
+        }
+        Some((first.names, first.loops))
+    }
+
+    /// Whether the counters of the loop `depth` levels out can be read
+    /// natively in a live render.
+    pub(crate) fn live_loop_counter(&self, py: Python<'_>, depth: usize) -> bool {
+        self.live_native(py)
+            .is_some_and(|(_, loops)| self.loops.len() > loops + depth)
+    }
+
     pub fn refresh_formatting_flags(&mut self, py: Python<'_>) -> PyResult<()> {
+        // A watched loop kept the dict the flags are in.
+        let kept = match self.live_loops.get_mut().last() {
+            Some(LiveLoop {
+                attributes: Some(attributes),
+                ..
+            }) => super::live::flags_in(attributes.bind(py))?,
+            _ => None,
+        };
+        if let Some(flags) = kept {
+            (self.autoescape, self.use_l10n, self.use_tz) = flags;
+            return Ok(());
+        }
         if let Some(context) = &self.formatting_context {
             (self.autoescape, self.use_l10n, self.use_tz) = super::live::flags(context.bind(py))?;
         }
@@ -925,7 +1041,7 @@ impl Context {
     pub fn push_variable(&mut self, name: String, value: Bound<'_, PyAny>, index: usize) {
         let replace = index != 0;
         if !replace {
-            let mut names_set = HashSet::new();
+            let mut names_set = FxHashSet::default();
             names_set.insert(name.clone());
             self.names.push(names_set);
             self.note_loop_scope(false);
@@ -1026,7 +1142,7 @@ impl Context {
         py: Python<'py>,
         values: impl IntoIterator<Item = (&'a str, Bound<'py, PyAny>)>,
     ) -> PyResult<()> {
-        self.names.push(HashSet::new());
+        self.names.push(FxHashSet::default());
         for (name, value) in values {
             if let Some(live) = &self.formatting_context {
                 live.bind(py).set_item(name, &value)?;
@@ -1353,6 +1469,17 @@ impl Context {
 
     fn fill_loop_dictionary(loop_: &ForLoop, dict: &Bound<'_, PyAny>) -> PyResult<()> {
         let py = dict.py();
+        // A watched `forloop` dict: write it without counting as a change.
+        if let Ok(watched) = dict.cast_exact::<super::live::WatchedDict>() {
+            let dict = watched.as_any().cast::<PyDict>()?;
+            dict.set_item(intern!(py, "counter0"), loop_.counter0())?;
+            dict.set_item(intern!(py, "counter"), loop_.counter())?;
+            dict.set_item(intern!(py, "revcounter"), loop_.rev_counter())?;
+            dict.set_item(intern!(py, "revcounter0"), loop_.rev_counter0())?;
+            dict.set_item(intern!(py, "first"), loop_.first())?;
+            dict.set_item(intern!(py, "last"), loop_.last())?;
+            return Ok(());
+        }
         dict.set_item(intern!(py, "counter0"), loop_.counter0())?;
         dict.set_item(intern!(py, "counter"), loop_.counter())?;
         dict.set_item(intern!(py, "revcounter"), loop_.rev_counter())?;
@@ -1416,21 +1543,59 @@ impl Context {
         };
         let context = context.bind(py);
         let methods = super::live::Methods::cached(&self.live_methods, context)?;
+        // A watched loop's layer is still the top one unless Python pushed
+        // another, so its names are written there directly.
+        let layer = self.live_native(py).and_then(|_| {
+            self.live_loops
+                .borrow()
+                .last()
+                .map(|live| live.layer.clone_ref(py))
+        });
         if let Some(names) = self.names.last() {
             for key in names {
                 if let Some(value) = self.get(py, key) {
-                    super::live::set(context, methods, &interned_name(py, key), &value)?;
+                    match &layer {
+                        Some(layer) => layer.bind(py).set_item(interned_name(py, key), &value)?,
+                        None => {
+                            super::live::set(context, methods, &interned_name(py, key), &value)?;
+                        }
+                    }
                 }
             }
         }
         let forloop = intern!(py, "forloop");
         let for_loop = self.loops.last().expect("inside native loop");
-        let dict = if first {
+        let watched = self
+            .live_loops
+            .borrow()
+            .last()
+            .filter(|live| live.loops + 1 == self.loops.len())
+            .map(|live| {
+                (
+                    Arc::clone(&live.changed),
+                    live.forloop.as_ref().map(|d| d.clone_ref(py)),
+                )
+            });
+        let dict = if let Some((changed, Some(dict))) = &watched
+            && !first
+            && !changed.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            // Nothing wrote to the layer, so `forloop` is still this dict.
+            dict.bind(py).clone().into_any()
+        } else if first {
             let parent = super::live::get(context, methods, forloop)
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| PyDict::new(py).into_any());
-            let dict = PyDict::new(py);
+            let dict = match &watched {
+                Some((changed, _)) => super::live::WatchedDict::new_in(py, Arc::clone(changed))?,
+                None => PyDict::new(py),
+            };
+            if watched.is_some()
+                && let Some(live) = self.live_loops.borrow_mut().last_mut()
+            {
+                live.forloop = Some(dict.clone().unbind());
+            }
             dict.set_item("parentloop", parent)?;
             if self.django_series(py)? >= (6, 0) {
                 dict.set_item("length", for_loop.length())?;

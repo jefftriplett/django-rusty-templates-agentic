@@ -449,7 +449,8 @@ impl Resolve for ForVariable {
             return Variable::new(self.at).resolve(py, template, context, failures);
         }
         let whole = self.variant == ForVariableName::Object;
-        if context.formatting_context.is_some()
+        if (context.formatting_context.is_some()
+            && (whole || !context.live_loop_counter(py, self.parent_count)))
             || context.forloop_parent_is_variable(self.parent_count + usize::from(whole))
             || context.shadowed_loop(self.parent_count, whole)
             || context.loop_dictionary_cached(py, self.parent_count)

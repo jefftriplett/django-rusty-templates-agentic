@@ -1278,13 +1278,10 @@ impl Render for For {
         }
         // Keep no handle on the live context or its new layer while the loop
         // renders: an inner loop may then render on native scopes.
-        let pushed = match &context.formatting_context {
-            Some(live) => super::live::push(live.bind(py)).map(|()| true)?,
-            None => false,
-        };
+        let pushed = context.push_live_loop(py)?;
         let result = self.render_loop_into(py, template, context, output);
-        if pushed && let Some(live) = &context.formatting_context {
-            super::live::pop(live.bind(py))?;
+        if let Some(watched) = pushed {
+            context.pop_live_loop(py, watched)?;
         }
         result
     }
