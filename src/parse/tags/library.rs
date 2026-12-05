@@ -471,7 +471,20 @@ impl<'py> Parser<'_, 'py> {
         }
         let filters = self.get_filters(parser)?;
         let tags = self.get_tags(parser)?;
-        self.external_filters.extend(filters);
+        // Django's parser lists its own built-in filters too. Those stay
+        // native: only a filter a library added or replaced is external.
+        let stock = self
+            .py
+            .import(intern!(self.py, "django.template.defaultfilters"))?
+            .getattr(intern!(self.py, "register"))?
+            .getattr(intern!(self.py, "filters"))?;
+        for (name, filter) in filters {
+            if stock.get_item(&name).is_ok_and(|django| django.is(&filter)) {
+                self.external_filters.remove(&name);
+            } else {
+                self.external_filters.insert(name, filter);
+            }
+        }
         for (name, tag) in tags {
             if self
                 .registered_compilers

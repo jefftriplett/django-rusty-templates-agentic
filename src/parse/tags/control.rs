@@ -18,6 +18,7 @@ use crate::parse::Parser;
 use crate::parse::PyParseError;
 use crate::parse::SilentNamedCycle;
 use crate::parse::SimpleCycle;
+use crate::parse::StockNode;
 use crate::parse::Tag;
 use crate::parse::TagElement;
 use crate::parse::TokenTree;
@@ -522,7 +523,28 @@ fn callback_free(nodes: &[TokenTree]) -> bool {
             | Tag::FilterBlock { nodes, .. }
             | Tag::Spaceless(nodes)
             | Tag::Verbatim(nodes) => callback_free(nodes),
-            Tag::Comment(_) | Tag::Load | Tag::TemplateTag(_) | Tag::Lorem(_) => true,
+            Tag::IfChanged { truthy, falsey, .. } => callback_free(truthy) && callback_free(falsey),
+            Tag::Comment(_)
+            | Tag::Load
+            | Tag::TemplateTag(_)
+            | Tag::Lorem(_)
+            | Tag::Now(_)
+            | Tag::FirstOf(_)
+            | Tag::WidthRatio { .. }
+            | Tag::CsrfToken(_)
+            | Tag::Url(_)
+            | Tag::Regroup(_)
+            | Tag::ResetCycle(_)
+            // A named cycle writes to the nearest scope that has its name,
+            // which may be a layer of the Django `Context`.
+            | Tag::Cycle(Cycle::Simple(_)) => true,
+            // The function gets only its arguments. `shadowed` has checked
+            // that no value Python holds leads back to the `Context`.
+            Tag::SimpleTag(tag) => !tag.takes_context,
+            Tag::Stock { node, .. } => matches!(
+                node.as_ref(),
+                StockNode::Static { .. } | StockNode::Prefix { .. } | StockNode::Translate { .. }
+            ),
             _ => false,
         },
     })
