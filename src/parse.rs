@@ -326,9 +326,9 @@ pub struct Parser<'t, 'py> {
     registered_compilers: Option<HashMap<String, Bound<'py, PyAny>>>,
     mixed_compilers: Option<bool>,
     /// the native block tags being parsed, for `command_stack`.
-    pub(crate) block_stack: Vec<(String, At)>,
+    pub(crate) block_stack: Vec<(Cow<'static, str>, At)>,
     pub(crate) block_floor: usize,
-    last_block: Option<(String, At)>,
+    last_block: Option<(Cow<'static, str>, At)>,
     /// Whether the node list being parsed has a non-text node.
     pub(crate) nontext: bool,
     /// The loader that found this template, for `parser.origin.loader`.
@@ -639,7 +639,7 @@ impl<'t, 'py> Parser<'t, 'py> {
         // A later branch of a tag (`else`, `empty`) is still that tag.
         let entry = match (&*start, self.last_block.take()) {
             ("else" | "elif" | "empty", Some(opening)) => opening,
-            _ => (start.to_string(), start_at),
+            _ => (start.clone(), start_at),
         };
         self.block_stack.push(entry);
         let nontext = std::mem::replace(&mut self.nontext, false);

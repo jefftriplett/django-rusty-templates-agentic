@@ -441,7 +441,7 @@ impl<'py> Parser<'_, 'py> {
         let parser = &parser;
         let enclosing: Vec<(String, String)> = self.block_stack[self.block_floor..]
             .iter()
-            .map(|(name, at)| (name.clone(), self.template.content(*at).to_string()))
+            .map(|(name, at)| (name.to_string(), self.template.content(*at).to_string()))
             .collect();
         let floor = std::mem::replace(&mut self.block_floor, self.block_stack.len());
         let nontext = self.nontext;
