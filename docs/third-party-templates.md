@@ -19,6 +19,10 @@ out and inspects again, so each template lists all of its blockers.
 `--try-isolated` then opts every blocking tag in (only in that process) and
 compiles each blocked template for real, reporting whether it stays native.
 
+`--try-auto` compiles each blocked template with the `"isolated_tags": "auto"`
+engine option instead, and reports which check sent a template back to
+Django's parser.
+
 ## Results (November 2026, Django 5.2)
 
 | Package | Version | Templates | Native | Blocked by the package's own tags | Native once those tags opt in |
@@ -54,6 +58,13 @@ same HTML as Django for a form with text, checkbox and radio fields, with no
 fallbacks. A clean compile alone doesn't show a tag renders correctly, so the
 other tags need the same kind of check before anyone opts them in.
 
+In December 2026, `--try-auto` gave the same answer as opting every blocking
+tag in by hand: all 11 crispy templates, 73 of 74 allauth templates and 86 of 95
+Wagtail templates compiled natively, and the rest have a `{% block %}` inside a
+custom tag's body. No compiler in these packages tripped another check. (The
+counts differ from the table because the December run covered more Wagtail
+apps and a newer allauth, 65.23.1.)
+
 Until a package opts in itself, a project can opt a tag in with the
 `isolated_tags` engine option:
 
@@ -69,3 +80,6 @@ Until a package opts in itself, a project can opt a tag in with the
 ```
 
 Library and tag names that don't exist raise `ImproperlyConfigured`.
+
+Or it can try every custom compiler with `"isolated_tags": "auto"`, described
+in the README.

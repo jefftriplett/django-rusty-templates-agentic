@@ -15,6 +15,7 @@ use crate::parse::TokenTree;
 use crate::parse::Unimplemented;
 use crate::parse::extract_as_variable;
 use crate::parse::stock;
+use crate::template::django_rusty_templates::Isolation;
 use dtl_lexer::core::Lexer;
 use dtl_lexer::core::TokenType;
 use dtl_lexer::tag::TagParts;
@@ -387,17 +388,27 @@ impl<'py> Parser<'_, 'py> {
         mixed
     }
 
+    /// Whether a compiler is compiled in isolation: it opted in, or the
+    /// engine tries every compiler (`"isolated_tags": "auto"`).
+    fn opted_in(&self, compiler: &Bound<'py, PyAny>) -> bool {
+        self.auto_isolation() || self.named_isolated(compiler)
+    }
+
+    fn auto_isolation(&self) -> bool {
+        matches!(self.engine.isolation, Isolation::Auto)
+    }
+
     /// Whether a compiler opted into isolated compilation, with its own
     /// `rusty_isolated_compiler` attribute or the engine's `isolated_tags`.
-    fn opted_in(&self, compiler: &Bound<'py, PyAny>) -> bool {
+    fn named_isolated(&self, compiler: &Bound<'py, PyAny>) -> bool {
         compiler
             .getattr("rusty_isolated_compiler")
             .is_ok_and(|value| value.is_truthy().unwrap_or(false))
-            || self
-                .engine
-                .isolated_compilers
-                .iter()
-                .any(|opted_in| opted_in.is(compiler))
+            || matches!(
+                &self.engine.isolation,
+                Isolation::Named(compilers)
+                    if compilers.iter().any(|opted_in| opted_in.is(compiler))
+            )
     }
 
     fn register_opaque(
@@ -412,7 +423,7 @@ impl<'py> Parser<'_, 'py> {
                 .is_ok_and(|value| value.is_truthy().unwrap_or(true))
             || self.mixed_compilers()
         {
-            if self.compiler_parser.is_some() {
+            if self.compiler_parser.is_some() && !self.auto_isolation() {
                 let error = crate::template::django_rusty_templates::TemplateSyntaxError::new_err(
                     "An isolated compiler registered a compiler requiring the full parser. Leave the registering compiler unannotated or opt its replacement in.",
                 );
@@ -445,6 +456,7 @@ impl<'py> Parser<'_, 'py> {
                     },
                     self.warning_origin.as_deref(),
                     self.origin,
+                    self.auto_isolation(),
                 ))?;
             for span in &self.compiler_loads {
                 parser.call_method1("load", (self.template.content(*span),))?;
@@ -459,10 +471,13 @@ impl<'py> Parser<'_, 'py> {
             .as_ref()
             .expect("compiler parser initialized")
             .bind(self.py);
+        // A compiler nobody opted in is watched: when it does something the
+        // isolated parser can't reproduce, the node comes back as None.
+        let auto = !self.named_isolated(compiler);
         let (node, end): (Py<PyAny>, usize) = parser
-            .call_method1("compile", (at.0, compiler))?
+            .call_method1("compile", (at.0, compiler, auto))?
             .extract()?;
-        if self.shares_parser_state(at.0 + at.1, end) {
+        if node.is_none(self.py) || self.shares_parser_state(at.0 + at.1, end) {
             // Django's parser compiled these tags inside the opaque body, out
             // of reach of the native inheritance, cycle and partial
             // registries. Compile the whole template with Django instead,
@@ -492,6 +507,10 @@ impl<'py> Parser<'_, 'py> {
                 .and_then(|registered| registered.get(&name))
                 .is_none_or(|registered| !registered.is(&tag))
             {
+                if auto && BUILTIN_TAGS.contains(&name.as_str()) {
+                    // The watched compiler replaced a built-in tag.
+                    return Err(Unimplemented::FullyCustomTag.into());
+                }
                 self.register_tag(&name, tag)?;
             }
         }

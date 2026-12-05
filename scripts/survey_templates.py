@@ -226,6 +226,60 @@ def try_isolated(engine, results, compilers):
         interop.compile_template = original
 
 
+def try_auto(results):
+    """Compile each blocked template with `"isolated_tags": "auto"`.
+
+    Records on each result whether the compile stayed native, or which check
+    sent the template back to Django's parser.
+    """
+    from django_rusty_templates import RustyTemplates, compiler, interop
+
+    engine = RustyTemplates(
+        {
+            "NAME": "auto",
+            "DIRS": [],
+            "APP_DIRS": True,
+            "OPTIONS": {"context_processors": [], "isolated_tags": "auto"},
+        }
+    ).engine
+    fallbacks = []
+    reasons = []
+    original = interop.compile_template
+    tripped = compiler.CompilerParser.tripped
+
+    def record(*args, **kwargs):
+        fallbacks.append(args[0])
+        return original(*args, **kwargs)
+
+    def record_reason(parser, node, end):
+        reason = tripped(parser, node, end)
+        if reason is not None:
+            reasons.append(reason)
+        return reason
+
+    interop.compile_template = record
+    compiler.CompilerParser.tripped = record_reason
+    try:
+        for result in results:
+            if result["mode"] != "custom tags":
+                continue
+            fallbacks.clear()
+            reasons.clear()
+            try:
+                engine.from_string(result["source"])
+            except Exception as error:  # noqa: BLE001 - reported, not fatal
+                message = str(error).strip().splitlines()[0]
+                result["auto"] = f"error: {type(error).__name__}: {message}"
+            else:
+                # A tag whose body holds `{% block %}` or `{% cycle %}` falls
+                # back without tripping a check.
+                reason = reasons[0] if reasons else "block, cycle or partial in a body"
+                result["auto"] = f"fallback: {reason}" if fallbacks else "native"
+    finally:
+        interop.compile_template = original
+        compiler.CompilerParser.tripped = tripped
+
+
 def app_templates(app_labels):
     from django.apps import apps
 
@@ -264,6 +318,14 @@ def main():
             "whether each blocked template then compiles natively"
         ),
     )
+    parser.add_argument(
+        "--try-auto",
+        action="store_true",
+        help=(
+            'compile each blocked template with "isolated_tags": "auto" and '
+            "report whether it stays native"
+        ),
+    )
     parser.add_argument("--json", type=Path, help="write every result here")
     args = parser.parse_args()
 
@@ -299,6 +361,9 @@ def main():
             }
         )
 
+    # Before try_isolated, which marks the compilers so "auto" stops watching.
+    if args.try_auto:
+        try_auto(results)
     if args.try_isolated:
         try_isolated(engine, results, compilers)
     print_report(results)
@@ -363,6 +428,11 @@ def print_report(results):
         )
         for message, count in errors.most_common(5):
             print(f"  {count} x {message[:150]}")
+    tried = [result for result in results if "auto" in result]
+    if tried:
+        print('\nWith "isolated_tags": "auto"\n')
+        for outcome, count in Counter(result["auto"] for result in tried).most_common():
+            print(f"{count:>5}  {outcome[:150]}")
     errors = [result for result in results if result["mode"] == "error"]
     if errors:
         print("\nErrors\n")

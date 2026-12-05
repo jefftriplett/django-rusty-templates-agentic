@@ -91,7 +91,7 @@ These three runs were measured one after another on 2026-12-04 with the same scr
 
 The eleven older scenarios didn't move beyond noise. Four of the new ones ran at about Django's speed, or a third of it, in 2026.11.6, because the filter or tag called Django's Python code for these inputs; 2026.12.1 handles them in Rust (#464, #468, #472). The isolated custom tag scenario moved after the release, when its loop started running on native scopes and Django's own filters stopped becoming Python calls after the tag (#474).
 
-Compiling the mixed template is still the one scenario where Django is faster (#455).
+Compiling the mixed template is still the one scenario where Django is faster (#455). The `"isolated_tags": "auto"` engine option changes that. Measured the same day with the option on, on the branch for #455: compiling the mixed template took 39.0 µs against Django's 49.3 (1.28×), rendering it took 204.9 µs (9.2×), and rendering the mixed template with built-in tags took 258.6 µs (6.1×). The other scenarios were within noise. The option is off by default, so the table shows the engine without it.
 
 ## Django 6.1
 
