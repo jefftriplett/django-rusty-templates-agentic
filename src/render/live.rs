@@ -12,7 +12,7 @@ use pyo3::exceptions::PyKeyError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyList, PyString};
+use pyo3::types::{PyBool, PyDict, PyList, PyString};
 
 static BASE_CONTEXT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static CONTEXT_DICT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -64,11 +64,52 @@ impl Methods {
     }
 }
 
+/// Whether `context` is exactly a `Context` or a `RequestContext`, which
+/// keep `dicts` and their flags in the instance `__dict__`.
+fn plain_context(context: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let py = context.py();
+    let kind = context.get_type();
+    Ok(
+        kind.is(CONTEXT.import(py, "django.template.context", "Context")?)
+            || kind.is(REQUEST_CONTEXT.import(py, "django.template.context", "RequestContext")?),
+    )
+}
+
+/// The instance `__dict__` of a plain context, read without the attribute
+/// lookup that `context.__dict__` goes through on every variable.
+fn instance_dict<'py>(context: &Bound<'py, PyAny>) -> Option<Bound<'py, PyDict>> {
+    // SAFETY: `context` is a valid object and the GIL is held.
+    let attributes =
+        unsafe { pyo3::ffi::PyObject_GenericGetDict(context.as_ptr(), std::ptr::null_mut()) };
+    // SAFETY: the result is a new reference, or null with an exception set.
+    let attributes = unsafe { Bound::from_owned_ptr_or_err(context.py(), attributes) };
+    attributes.ok()?.cast_into::<PyDict>().ok()
+}
+
 fn dicts<'py>(context: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyList>>> {
-    Ok(context
-        .getattr(intern!(context.py(), "dicts"))?
-        .cast_into_exact::<PyList>()
-        .ok())
+    let name = intern!(context.py(), "dicts");
+    let dicts = match plain_context(context)?
+        .then(|| instance_dict(context))
+        .flatten()
+        .map(|attributes| attributes.get_item(name))
+    {
+        Some(Ok(Some(dicts))) => dicts,
+        _ => context.getattr(name)?,
+    };
+    Ok(dicts.cast_into_exact::<PyList>().ok())
+}
+
+/// A flag of a context: `True`, `False` or `None` by identity, which is what
+/// they nearly always are.
+fn flag(value: &Bound<'_, PyAny>) -> PyResult<Option<bool>> {
+    let py = value.py();
+    if value.is(PyBool::new(py, true)) {
+        Ok(Some(true))
+    } else if value.is(PyBool::new(py, false)) {
+        Ok(Some(false))
+    } else {
+        value.extract()
+    }
 }
 
 /// A layer that is a `dict` or `ContextDict`, neither of which overrides
@@ -141,11 +182,8 @@ pub fn flags(context: &Bound<'_, PyAny>) -> PyResult<(bool, Option<bool>, Option
         intern!(py, "use_l10n"),
         intern!(py, "use_tz"),
     );
-    let kind = context.get_type();
-    if (kind.is(CONTEXT.import(py, "django.template.context", "Context")?)
-        || kind.is(REQUEST_CONTEXT.import(py, "django.template.context", "RequestContext")?))
-        && let Ok(attributes) = context.getattr(intern!(py, "__dict__"))
-        && let Ok(attributes) = attributes.cast::<PyDict>()
+    if plain_context(context)?
+        && let Some(attributes) = instance_dict(context)
         && let (Some(autoescape), Some(use_l10n), Some(use_tz)) = (
             attributes.get_item(names.0)?,
             attributes.get_item(names.1)?,
@@ -153,9 +191,12 @@ pub fn flags(context: &Bound<'_, PyAny>) -> PyResult<(bool, Option<bool>, Option
         )
     {
         return Ok((
-            autoescape.extract()?,
-            use_l10n.extract()?,
-            use_tz.extract()?,
+            match flag(&autoescape)? {
+                Some(autoescape) => autoescape,
+                None => autoescape.extract()?,
+            },
+            flag(&use_l10n)?,
+            flag(&use_tz)?,
         ));
     }
     Ok((
