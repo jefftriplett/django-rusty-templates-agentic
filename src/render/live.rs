@@ -7,18 +7,120 @@
 //! methods use Python.
 
 use std::cell::Cell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pyo3::exceptions::PyKeyError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyList, PyString};
+use pyo3::types::{PyBool, PyDict, PyList, PyString, PyTuple};
 
 static BASE_CONTEXT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static CONTEXT_DICT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static CONTEXT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static REQUEST_CONTEXT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static WEAKREF_COUNT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+/// A layer of a live context, or a `forloop` dict, that Rust also keeps
+/// natively. Rust writes it through the `dict` C API, which skips these
+/// methods; a write from Python sets `changed`, so Rust knows to read the
+/// live context again instead of its own copy.
+#[pyclass(extends = PyDict)]
+pub struct WatchedDict {
+    changed: Arc<AtomicBool>,
+}
+
+impl WatchedDict {
+    pub fn new_in(py: Python<'_>, changed: Arc<AtomicBool>) -> PyResult<Bound<'_, PyDict>> {
+        Ok(Bound::new(py, Self { changed })?
+            .into_any()
+            .cast_into::<PyDict>()?)
+    }
+
+    /// `dict.<name>(self, *args, **kwargs)`, after noting the change.
+    fn changing<'py>(
+        slf: &Bound<'py, Self>,
+        name: &str,
+        args: &Bound<'py, PyTuple>,
+        kwargs: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
+        slf.borrow().changed.store(true, Ordering::Relaxed);
+        let mut all = vec![slf.clone().into_any()];
+        all.extend(args.iter());
+        py.get_type::<PyDict>()
+            .getattr(name)?
+            .call(PyTuple::new(py, all)?, kwargs)
+    }
+}
+
+#[pymethods]
+impl WatchedDict {
+    fn __setitem__(
+        slf: &Bound<'_, Self>,
+        key: Bound<'_, PyAny>,
+        value: Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        slf.borrow().changed.store(true, Ordering::Relaxed);
+        slf.as_any().cast::<PyDict>()?.set_item(key, value)
+    }
+
+    fn __delitem__(slf: &Bound<'_, Self>, key: Bound<'_, PyAny>) -> PyResult<()> {
+        slf.borrow().changed.store(true, Ordering::Relaxed);
+        slf.as_any().cast::<PyDict>()?.del_item(key)
+    }
+
+    #[pyo3(signature = (*args, **kwargs))]
+    fn update<'py>(
+        slf: &Bound<'py, Self>,
+        args: &Bound<'py, PyTuple>,
+        kwargs: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        Self::changing(slf, "update", args, kwargs)
+    }
+
+    #[pyo3(signature = (*args, **kwargs))]
+    fn pop<'py>(
+        slf: &Bound<'py, Self>,
+        args: &Bound<'py, PyTuple>,
+        kwargs: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        Self::changing(slf, "pop", args, kwargs)
+    }
+
+    #[pyo3(signature = (*args, **kwargs))]
+    fn popitem<'py>(
+        slf: &Bound<'py, Self>,
+        args: &Bound<'py, PyTuple>,
+        kwargs: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        Self::changing(slf, "popitem", args, kwargs)
+    }
+
+    #[pyo3(signature = (*args, **kwargs))]
+    fn clear<'py>(
+        slf: &Bound<'py, Self>,
+        args: &Bound<'py, PyTuple>,
+        kwargs: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        Self::changing(slf, "clear", args, kwargs)
+    }
+
+    #[pyo3(signature = (*args, **kwargs))]
+    fn setdefault<'py>(
+        slf: &Bound<'py, Self>,
+        args: &Bound<'py, PyTuple>,
+        kwargs: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        Self::changing(slf, "setdefault", args, kwargs)
+    }
+
+    fn __ior__(slf: &Bound<'_, Self>, other: Bound<'_, PyAny>) -> PyResult<()> {
+        slf.borrow().changed.store(true, Ordering::Relaxed);
+        slf.as_any().cast::<PyDict>()?.update(other.cast()?)
+    }
+}
 
 /// Which of `BaseContext`'s `__getitem__` and `__setitem__` a context's type
 /// keeps, remembered for one context object.
@@ -51,6 +153,11 @@ impl Methods {
         })
     }
 
+    /// Whether the context's type keeps both of `BaseContext`'s methods.
+    pub fn stock(self) -> bool {
+        self.get && self.set
+    }
+
     /// The methods of `context`, read once per context object and type.
     pub fn cached(cache: &Cell<Option<Self>>, context: &Bound<'_, PyAny>) -> PyResult<Self> {
         if let Some(methods) = cache.get()
@@ -64,11 +171,52 @@ impl Methods {
     }
 }
 
-fn dicts<'py>(context: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyList>>> {
-    Ok(context
-        .getattr(intern!(context.py(), "dicts"))?
-        .cast_into_exact::<PyList>()
-        .ok())
+/// Whether `context` is exactly a `Context` or a `RequestContext`, which
+/// keep `dicts` and their flags in the instance `__dict__`.
+fn plain_context(context: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let py = context.py();
+    let kind = context.get_type();
+    Ok(
+        kind.is(CONTEXT.import(py, "django.template.context", "Context")?)
+            || kind.is(REQUEST_CONTEXT.import(py, "django.template.context", "RequestContext")?),
+    )
+}
+
+/// The instance `__dict__` of a plain context, read without the attribute
+/// lookup that `context.__dict__` goes through on every variable.
+fn instance_dict<'py>(context: &Bound<'py, PyAny>) -> Option<Bound<'py, PyDict>> {
+    // SAFETY: `context` is a valid object and the GIL is held.
+    let attributes =
+        unsafe { pyo3::ffi::PyObject_GenericGetDict(context.as_ptr(), std::ptr::null_mut()) };
+    // SAFETY: the result is a new reference, or null with an exception set.
+    let attributes = unsafe { Bound::from_owned_ptr_or_err(context.py(), attributes) };
+    attributes.ok()?.cast_into::<PyDict>().ok()
+}
+
+pub fn dicts<'py>(context: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyList>>> {
+    let name = intern!(context.py(), "dicts");
+    let dicts = match plain_context(context)?
+        .then(|| instance_dict(context))
+        .flatten()
+        .map(|attributes| attributes.get_item(name))
+    {
+        Some(Ok(Some(dicts))) => dicts,
+        _ => context.getattr(name)?,
+    };
+    Ok(dicts.cast_into_exact::<PyList>().ok())
+}
+
+/// A flag of a context: `True`, `False` or `None` by identity, which is what
+/// they nearly always are.
+fn flag(value: &Bound<'_, PyAny>) -> PyResult<Option<bool>> {
+    let py = value.py();
+    if value.is(PyBool::new(py, true)) {
+        Ok(Some(true))
+    } else if value.is(PyBool::new(py, false)) {
+        Ok(Some(false))
+    } else {
+        value.extract()
+    }
 }
 
 /// A layer that is a `dict` or `ContextDict`, neither of which overrides
@@ -76,6 +224,7 @@ fn dicts<'py>(context: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyList>
 fn plain_layer<'a, 'py>(layer: &'a Bound<'py, PyAny>) -> PyResult<Option<&'a Bound<'py, PyDict>>> {
     let py = layer.py();
     if layer.is_exact_instance_of::<PyDict>()
+        || layer.is_exact_instance_of::<WatchedDict>()
         || layer
             .get_type()
             .is(CONTEXT_DICT.import(py, "django.template.context", "ContextDict")?)
@@ -127,9 +276,43 @@ pub fn set(
         && let Some(dicts) = dicts(context)?
         && let Ok(layer) = dicts.get_item(dicts.len().wrapping_sub(1))
     {
-        return layer.set_item(key, value);
+        // Rust's own write to a watched layer isn't a change to notice.
+        return match layer.cast_exact::<WatchedDict>() {
+            Ok(watched) => watched.as_any().cast::<PyDict>()?.set_item(key, value),
+            Err(_) => layer.set_item(key, value),
+        };
     }
     context.set_item(key, value)
+}
+
+/// The instance `__dict__` of a plain context, which holds its flags.
+pub fn attributes<'py>(context: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyDict>>> {
+    Ok(plain_context(context)?
+        .then(|| instance_dict(context))
+        .flatten())
+}
+
+/// `(autoescape, use_l10n, use_tz)` of a context.
+pub type Flags = (bool, Option<bool>, Option<bool>);
+
+/// The flags in a plain context's instance `__dict__`, if all are there.
+pub fn flags_in(attributes: &Bound<'_, PyDict>) -> PyResult<Option<Flags>> {
+    let py = attributes.py();
+    let (Some(autoescape), Some(use_l10n), Some(use_tz)) = (
+        attributes.get_item(intern!(py, "autoescape"))?,
+        attributes.get_item(intern!(py, "use_l10n"))?,
+        attributes.get_item(intern!(py, "use_tz"))?,
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some((
+        match flag(&autoescape)? {
+            Some(autoescape) => autoescape,
+            None => autoescape.extract()?,
+        },
+        flag(&use_l10n)?,
+        flag(&use_tz)?,
+    )))
 }
 
 /// `(autoescape, use_l10n, use_tz)` of a live context. A plain `Context` or
@@ -141,22 +324,10 @@ pub fn flags(context: &Bound<'_, PyAny>) -> PyResult<(bool, Option<bool>, Option
         intern!(py, "use_l10n"),
         intern!(py, "use_tz"),
     );
-    let kind = context.get_type();
-    if (kind.is(CONTEXT.import(py, "django.template.context", "Context")?)
-        || kind.is(REQUEST_CONTEXT.import(py, "django.template.context", "RequestContext")?))
-        && let Ok(attributes) = context.getattr(intern!(py, "__dict__"))
-        && let Ok(attributes) = attributes.cast::<PyDict>()
-        && let (Some(autoescape), Some(use_l10n), Some(use_tz)) = (
-            attributes.get_item(names.0)?,
-            attributes.get_item(names.1)?,
-            attributes.get_item(names.2)?,
-        )
+    if let Some(attributes) = attributes(context)?
+        && let Some(flags) = flags_in(&attributes)?
     {
-        return Ok((
-            autoescape.extract()?,
-            use_l10n.extract()?,
-            use_tz.extract()?,
-        ));
+        return Ok(flags);
     }
     Ok((
         context.getattr(names.0)?.extract()?,

@@ -70,6 +70,7 @@ impl<'t> Token {
     }
 }
 
+#[derive(Clone)]
 pub struct Lexer<'t> {
     template: TemplateString<'t>,
     rest: &'t str,

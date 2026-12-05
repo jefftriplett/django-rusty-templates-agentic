@@ -7,149 +7,115 @@ It never parses the native prefix or trailing native nodes.
 
 import re
 
-from django.template.base import NodeList, Parser, Token, TokenType
+from django.template.base import Node, NodeList, Parser, Token, TokenType
 from django.template.defaulttags import load
-from django.template.loader_tags import BlockNode, ExtendsNode
 from django.template import Origin
 
 from .diagnostics import allows_multiline_tags, get_exception_info, make_lexer
 
 
-# The `"isolated_tags": "auto"` engine option tries every custom compiler as
-# isolated. The classes below record what a compiler did that this parser can't
-# reproduce, so the template can go back to Django's parser instead.
+class NativeBodyNode(Node):
+    """a compiler's body, compiled and rendered by Rust."""
 
+    def __init__(self, template):
+        self.template = template
 
-class _WatchedOrigin(Origin):
-    """Django's Origin names the loader that found the template; this one
-    can't, so reading it is recorded."""
-
-    def __init__(self, name, template_name, trips):
-        self._rusty_trips = trips
-        super().__init__(name, template_name)
-
-    @property
-    def loader(self):
-        self._rusty_trips["origin.loader"] = True
-
-    @loader.setter
-    def loader(self, value):
-        pass
-
-
-def _recorded(name, reason):
-    method = getattr(list, name)
-
-    def wrapper(self, *args, **kwargs):
-        self.trips[reason] = True
-        return method(self, *args, **kwargs)
-
-    wrapper.__name__ = name
-    return wrapper
-
-
-class _WatchedStack(list):
-    """`Parser.command_stack`. Django's parser only appends and pops. Any read
-    is recorded, because the enclosing native block tags aren't on it."""
-
-    __slots__ = ("trips",)
-    __hash__ = None
-
-
-for _name in (
-    "__getitem__",
-    "__iter__",
-    "__len__",
-    "__contains__",
-    "__reversed__",
-    "__eq__",
-    "__ne__",
-    "__repr__",
-    "__add__",
-    "__mul__",
-    "index",
-    "count",
-    "copy",
-):
-    setattr(_WatchedStack, _name, _recorded(_name, "command_stack"))
-
-
-class _WatchedTokens(list):
-    """`Parser.tokens`, last token first. Taking the next token and pushing a
-    taken token back are what Django's parser does; anything else is recorded.
-    """
-
-    __slots__ = ("trips",)
-
-    def pop(self, index=-1):
-        if index != -1:
-            self.trips["tokens"] = True
-        return list.pop(self, index)
-
-    def append(self, token):
-        if type(token) is not _WatchedToken or (
-            self and token._rusty_end > list.__getitem__(self, -1)._rusty_start
-        ):
-            self.trips["tokens"] = True
-        list.append(self, token)
-
-    def __delitem__(self, index):
-        if index != -1:
-            self.trips["tokens"] = True
-        list.__delitem__(self, index)
-
-
-for _name in (
-    "__setitem__",
-    "__iadd__",
-    "__imul__",
-    "insert",
-    "extend",
-    "remove",
-    "clear",
-    "sort",
-    "reverse",
-):
-    setattr(_WatchedTokens, _name, _recorded(_name, "tokens"))
-
-
-class _WatchedToken(Token):
-    """Rust has already read the source of the tokens a compiler leaves
-    behind, so a change to one of those is recorded."""
-
-    def __setattr__(self, name, value):
-        if name == "contents" or name == "token_type":
-            self._rusty_mutated.append(self)
-        object.__setattr__(self, name, value)
+    def render(self, context):
+        return self.template._render_fragment(context)
 
 
 class CompilerParser(Parser):
-    def __init__(
-        self, source, engine, filename=None, template_name=None, watched=False
-    ):
+    def __init__(self, source, engine, filename=None, template_name=None, loader=None):
         self.source = source
         self.engine = engine
         self.end = 0
-        # What an auto-isolated compiler did that needs Django's parser.
-        self.watched = watched
-        self.trips = {}
-        self._mutated = []
-        name = filename or "<unknown source>"
-        if watched:
-            self.origin = _WatchedOrigin(name, template_name, self.trips)
-        else:
-            self.origin = Origin(name, template_name)
+        self.origin = Origin(filename or "<unknown source>", template_name, loader)
+        self._tokens = []
+        self._snapshot = None
+        self._lexed_to = 0
+        self._lexed_from_source = True
         super().__init__(
             [], engine.template_libraries, engine.template_builtins, self.origin
         )
-        if watched:
-            self.command_stack = _WatchedStack()
-            self.command_stack.trips = self.trips
-        self._watched_stack = self.command_stack
+        self._dirty = False
+        self._lexed_from_source = True
         self._source_bytes = source.encode()
-        self._tokenized = False
+        self._lexed_to = 0
         self.completed_spans = []
         self.compiler_failed = False
+
+    # `tokens` is what a compiler sees. Rust has pointed out only
+    # the tokens the usual calls need, so a direct read lexes the rest first,
+    # and a change is noticed so Rust can go on from the changed tokens.
+    @property
+    def tokens(self):
+        self._fill()
+        if self._snapshot is None:
+            self._snapshot = [
+                (token, token.contents, token.token_type) for token in self._tokens
+            ]
+        return self._tokens
+
+    @tokens.setter
+    def tokens(self, value):
+        self._tokens = value
+        self._dirty = True
+        # The compiler chose every token that is left.
+        self._lexed_from_source = False
+
+    def prepend_token(self, token):
+        if not hasattr(token, "_rusty_start"):
+            self._dirty = True
+        self._tokens.append(token)
+
+    def _changed(self):
+        """Whether the compiler left tokens other than the template's own."""
+        if self._dirty:
+            return True
+        if self._snapshot is None:
+            return False
+        left = self._snapshot
+        if len(self._tokens) > len(left):
+            return True
+        # What is left must be the first tokens of what was there, unchanged.
+        tail = left[: len(self._tokens)]
+        return any(
+            token is not original
+            or token.contents != contents
+            or token.token_type != kind
+            for token, (original, contents, kind) in zip(self._tokens, tail)
+        )
+
+    def _regenerate(self):
+        """The template with what follows `self.end` rebuilt from the tokens
+        the compiler left, for Rust to go on from."""
+        parts = []
+        for token in reversed(self._tokens):
+            start = getattr(token, "_rusty_start", None)
+            if (
+                start is not None
+                and token.contents == token._rusty_contents
+                and token.token_type == token._rusty_type
+            ):
+                parts.append(self._source_bytes[start : token._rusty_end].decode())
+            elif token.token_type == TokenType.VAR:
+                parts.append("{{ " + token.contents + " }}")
+            elif token.token_type == TokenType.BLOCK:
+                parts.append("{% " + token.contents + " %}")
+            elif token.token_type == TokenType.COMMENT:
+                parts.append("{# " + token.contents + " #}")
+            else:
+                parts.append(token.contents)
+        rest = self._source_bytes[self._lexed_to :] if self._lexed_from_source else b""
+        self._source_bytes = (
+            self._source_bytes[: self.end] + "".join(parts).encode() + rest
+        )
+        self.source = self._source_bytes.decode()
+        self._tokens = []
+        self._lexed_to = self.end
+        self._lexed_from_source = True
+        self._dirty = False
+        return self.source
 
     def _lexer(self, source):
         return make_lexer(
@@ -163,73 +129,92 @@ class CompilerParser(Parser):
         load(self, token)
 
     def next_token(self):
-        token = super().next_token()
-        self.end = max(self.end, token._rusty_end)
+        if not self._tokens:
+            self._fill()
+        token = self._tokens.pop()
+        self.end = max(self.end, getattr(token, "_rusty_end", self.end))
         return token
 
-    def tripped(self, node, end):
-        """Why an auto-isolated compiler needs Django's parser, if it does."""
-        if self.trips:
-            return next(iter(self.trips))
-        if self.tokens is not self._watched_tokens:
-            return "tokens"
-        if self.command_stack is not self._watched_stack:
-            return "command_stack"
-        if any(token._rusty_start >= end for token in self._mutated):
-            return "tokens"
-        if isinstance(node, (ExtendsNode, BlockNode)) or getattr(
-            node, "must_be_first", False
-        ):
-            return "must_be_first"
-        # Set by Django's own block and cycle compilers, whatever tag name
-        # they were registered under.
-        state = vars(self)
-        if (
-            "__loaded_blocks" in state
-            or "_named_cycle_nodes" in state
-            or "_last_cycle_node" in state
-        ):
-            return "shared parser state"
-        return None
+    def parse(self, parse_until=None):
+        # The body a compiler asks for is parsed by Rust, not by
+        # Django's parser, so it renders natively.
+        if parse_until:
+            start = self._tokens[-1]._rusty_start if self._tokens else self._lexed_to
+            compiled = self.engine._compile_body(
+                start, list(parse_until), self.origin.template_name
+            )
+            if compiled is not None:
+                template, end, end_tag = compiled
+                while self._tokens and self._tokens[-1]._rusty_start < end:
+                    self._tokens.pop()
+                if not self._tokens and self._lexed_to <= end:
+                    # Only the end tag is lexed for the compiler to read.
+                    self._tokens[:] = self._lex(end, end_tag)
+                    self._lexed_to = end_tag
+                return NodeList([NativeBodyNode(template)])
+        self._fill()
+        self._django_body = True
+        return super().parse(parse_until)
 
-    def compile(self, byte_start, compiler, auto=False):
-        if not self._tokenized:
-            start = len(self._source_bytes[:byte_start].decode())
+    def _lex(self, byte_start, byte_end=None):
+        """The tokens of the source from `byte_start`, annotated with offsets."""
+        start = len(self._source_bytes[:byte_start].decode())
+        if byte_end is None:
             suffix = self.source[start:]
-            tokens = self._lexer(suffix).tokenize()
-            line_offset = self.source[:start].count("\n")
-            byte_cursor, char_cursor = byte_start, 0
-            for token in tokens:
-                left, right = token.position
-                byte_cursor += len(suffix[char_cursor:left].encode())
-                token._rusty_start = byte_cursor
-                byte_cursor += len(suffix[left:right].encode())
-                token._rusty_end = byte_cursor
-                char_cursor = right
-                token.position = (left + start, right + start)
-                token.lineno += line_offset
-                if not self.engine.debug:
-                    token.position = None
-                if self.watched:
-                    token._rusty_mutated = self._mutated
-                    token.__class__ = _WatchedToken
-            if self.watched:
-                self.tokens = _WatchedTokens(reversed(tokens))
-                self.tokens.trips = self.trips
-            else:
-                self.tokens = list(reversed(tokens))
-            self._watched_tokens = self.tokens
-            self._tokenized = True
+        else:
+            suffix = self._source_bytes[byte_start:byte_end].decode()
+        tokens = self._lexer(suffix).tokenize()
+        line_offset = self.source[:start].count("\n")
+        byte_cursor, char_cursor = byte_start, 0
+        for token in tokens:
+            left, right = token.position
+            byte_cursor += len(suffix[char_cursor:left].encode())
+            token._rusty_start = byte_cursor
+            byte_cursor += len(suffix[left:right].encode())
+            token._rusty_end = byte_cursor
+            char_cursor = right
+            token.position = (left + start, right + start)
+            token.lineno += line_offset
+            token._rusty_contents = token.contents
+            token._rusty_type = token.token_type
+            if not self.engine.debug:
+                token.position = None
+        return tokens
+
+    def _fill(self):
+        """lex what is left of the source, once a compiler reads
+        past the tokens Rust has pointed out."""
+        if self._lexed_to < len(self._source_bytes):
+            rest = self._lex(self._lexed_to)
+            self._lexed_to = len(self._source_bytes)
+            self._tokens[:0] = reversed(rest)
+
+    def delete_first_token(self):
+        if not self._tokens:
+            self._fill()
+        self.end = max(self.end, getattr(self._tokens[-1], "_rusty_end", self.end))
+        del self._tokens[-1]
+
+    def compile(self, byte_start, compiler, tag_end, enclosing=(), nontext=False):
+        """Run `compiler` for the tag at `byte_start`. Returns its node, where
+        the tokens it consumed end, the rebuilt template if it changed the
+        tokens after that, and whether Django's parser compiled a body."""
         # Rust has already consumed supported nodes between custom boundaries.
         # Keep the remaining token objects, including compiler pushback.
-        while self.tokens and self.tokens[-1]._rusty_start < byte_start:
-            self.tokens.pop()
+        while self._tokens and self._tokens[-1]._rusty_start < byte_start:
+            self._tokens.pop()
+        if not self._tokens:
+            self._tokens = self._lex(byte_start, tag_end)
+            self._lexed_to = tag_end
         self.end = byte_start
         token = self.next_token()
         assert token.token_type == TokenType.BLOCK
-        self.trips.clear()
-        self._mutated.clear()
-        self.fallback_reason = None
+        self._snapshot = None
+        self._dirty = False
+        self._django_body = False
+        # The native block tags around this one, which Rust is parsing.
+        for name, raw in enclosing:
+            self.command_stack.append((name, Token(TokenType.BLOCK, raw[2:-2].strip())))
         self.command_stack.append((token.contents.split()[0], token))
         try:
             try:
@@ -238,14 +223,11 @@ class CompilerParser(Parser):
                 # Match Parser.parse(): compiler errors are annotated here,
                 # while errors from extend_nodelist go straight to Template.
                 raise self.error(token, error)
-            self.extend_nodelist(NodeList(), node, token)
+            # Django refuses a `must_be_first` node after another node.
+            siblings = NodeList()
+            siblings.contains_nontext = nontext
+            self.extend_nodelist(siblings, node, token)
         except BaseException as error:
-            if auto and isinstance(error, Exception):
-                # The error may come from what this parser couldn't provide.
-                # Django's parser decides, which runs the compiler again.
-                self.fallback_reason = self.tripped(None, len(self._source_bytes))
-                if self.fallback_reason is not None:
-                    return None, byte_start
             # Record failure before Template's debug hook. Annotation itself
             # may fail for readonly exceptions; neither error may replay a call.
             self.compiler_failed = True
@@ -254,20 +236,17 @@ class CompilerParser(Parser):
                     self.source, self.origin, error, error.token
                 )
             raise
-        self.command_stack.pop()
+        del self.command_stack[-1 - len(enclosing) :]
+        if self._changed():
+            # Rust reads the rest of the template from the tokens left here.
+            source = self._regenerate()
+            self.completed_spans.append((byte_start, self.end))
+            return node, self.end, source, self._django_body
         # delete_first_token() deliberately doesn't use next_token() in Django.
         # The first still-pending token provides the exact consumed boundary.
-        if auto and (self.trips or self.tokens is not self._watched_tokens):
-            # The pending tokens may no longer be the ones tokenized here.
-            self.fallback_reason = self.tripped(node, byte_start)
-            return None, byte_start
-        end = self.tokens[-1]._rusty_start if self.tokens else len(self._source_bytes)
-        if auto:
-            self.fallback_reason = self.tripped(node, end)
-            if self.fallback_reason is not None:
-                return None, end
+        end = self._tokens[-1]._rusty_start if self._tokens else self._lexed_to
         self.completed_spans.append((byte_start, end))
-        return node, end
+        return node, end, None, self._django_body
 
     def canonical_error(self, native_error):
         """Validate outer syntax without executing completed compilers again."""

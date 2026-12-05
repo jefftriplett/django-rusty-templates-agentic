@@ -721,7 +721,13 @@ impl Render for Tag {
                 rendered
             }
             Self::Block { name, nodes } => {
-                if let Some(blocks) = &context.python_blocks {
+                // A native child's override is in the native block stack,
+                // which Django's block context doesn't hold.
+                if let Some(blocks) = context
+                    .python_blocks
+                    .as_ref()
+                    .filter(|_| !context.inheritance_blocks.contains_key(name))
+                {
                     let value = blocks
                         .bind(py)
                         .get_item(name)?
@@ -805,7 +811,13 @@ impl Render for Tag {
                 Cow::Owned(context.render_partial(py, &body)?.into_owned())
             }
             Self::Block { name, nodes } => {
-                if let Some(blocks) = &context.python_blocks {
+                // A native child's override is in the native block stack,
+                // which Django's block context doesn't hold.
+                if let Some(blocks) = context
+                    .python_blocks
+                    .as_ref()
+                    .filter(|_| !context.inheritance_blocks.contains_key(name))
+                {
                     Cow::Owned(
                         blocks
                             .bind(py)
@@ -1266,13 +1278,10 @@ impl Render for For {
         }
         // Keep no handle on the live context or its new layer while the loop
         // renders: an inner loop may then render on native scopes.
-        let pushed = match &context.formatting_context {
-            Some(live) => super::live::push(live.bind(py)).map(|()| true)?,
-            None => false,
-        };
+        let pushed = context.push_live_loop(py)?;
         let result = self.render_loop_into(py, template, context, output);
-        if pushed && let Some(live) = &context.formatting_context {
-            super::live::pop(live.bind(py))?;
+        if let Some(watched) = pushed {
+            context.pop_live_loop(py, watched)?;
         }
         result
     }
