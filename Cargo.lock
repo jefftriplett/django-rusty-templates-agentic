@@ -255,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "django-rusty-templates"
-version = "2026.11.6"
+version = "2026.12.1"
 dependencies = [
  "dtl-core",
  "dtl-lexer",
