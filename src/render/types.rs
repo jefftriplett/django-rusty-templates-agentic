@@ -1029,7 +1029,9 @@ impl Context {
         self.names.push(HashSet::new());
         for (name, value) in values {
             if let Some(live) = &self.formatting_context {
-                live.bind(py).set_item(name, &value)?;
+                let live = live.bind(py);
+                let methods = super::live::Methods::cached(&self.live_methods, live)?;
+                super::live::set(live, methods, &interned_name(py, name), &value)?;
             }
             // A name given twice keeps its last value.
             let first = self
