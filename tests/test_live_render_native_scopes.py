@@ -192,10 +192,15 @@ def test_loop_runs_on_native_scopes(body):
 
 
 def test_named_cycle_loop_stays_on_the_django_context():
-    source = LOAD + "{% for row in rows %}{% cycle 'a' 'b' as x %}{% endfor %}"
+    source = LOAD + "{% for row in rows %}{% cycle 'a' 'b' as x %}{% endfor %}{{ x }}"
     template = Engine(libraries=LIBRARIES).from_string(source)
     baseline = Engine(libraries=LIBRARIES).from_string(LOAD)
-    _, calls = python_calls(lambda: template.render(values()), {"push"})
+    expected = (
+        DjangoEngine(libraries=LIBRARIES).from_string(source).render(Context(values()))
+    )
+    output, calls = python_calls(lambda: template.render(values()), {"push"})
+    # The named cycle writes to the `x` outside the loop.
+    assert output == expected == "[opaque]abaa"
     _, base = python_calls(lambda: baseline.render(values()), {"push"})
     assert len(calls) > len(base)
 
