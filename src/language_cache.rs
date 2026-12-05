@@ -7,6 +7,8 @@ use pyo3::sync::{MutexExt, PyOnceLock};
 use pyo3::types::{PyBool, PyDict, PyModule, PyString, PyType};
 use pyo3::{PyTraverseError, PyVisit};
 
+use crate::gc::Gc;
+
 static GET_LANGUAGE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static SETTINGS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static CATALOG: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -234,11 +236,25 @@ impl std::fmt::Debug for CatalogCache {
 ///
 /// Django recomputes values such as translated strings and number formats on
 /// every filter call. A render usually keeps one language, so the value is
-/// recomputed only when `get_language()` reports a different one, which also
-/// covers `{% language %}` and Python code that activates a language.
+/// recomputed only when the active translation changes, which also covers
+/// `{% language %}` and Python code that activates a language.
 #[derive(Clone, Debug)]
 pub struct LanguageCache<T> {
-    entry: Option<(String, T)>,
+    // `None` as the value when `get_language()` returned `None`.
+    entry: Option<(Key, Option<T>)>,
+}
+
+/// What a cached value was computed for. Comparing the active translation
+/// object needs no Python call, where `get_language()` calls its
+/// `to_language()` or reads `settings.LANGUAGE_CODE` every time.
+#[derive(Clone, Debug)]
+enum Key {
+    /// The active translation, held so its address can't be reused.
+    Translation(Gc<Py<PyAny>>),
+    /// No translation was active: `settings.LANGUAGE_CODE`, read once.
+    Default,
+    /// The language code, where the active translation can't be read.
+    Code(Option<String>),
 }
 
 impl<T> Default for LanguageCache<T> {
@@ -256,15 +272,36 @@ impl<T> LanguageCache<T> {
         py: Python<'py>,
         init: impl FnOnce(&Bound<'py, PyString>) -> PyResult<T>,
     ) -> PyResult<Option<&mut T>> {
-        let language = get_language(py)?;
-        let Ok(language) = language.cast_into::<PyString>() else {
-            return Ok(None);
+        let cached = self.entry.as_ref().map(|(key, _)| key);
+        let key = match active_translation(py)? {
+            Active::Translation(translation) => match cached {
+                Some(Key::Translation(cached)) if cached.bind(py).is(&translation) => None,
+                _ => Some(Key::Translation(Gc::new_in(py, translation.unbind()))),
+            },
+            Active::Default => match cached {
+                Some(Key::Default) => None,
+                _ => Some(Key::Default),
+            },
+            Active::Unknown => {
+                let language = get_language(py)?;
+                let code = match language.cast::<PyString>() {
+                    Ok(language) => Some(language.to_str()?.to_owned()),
+                    Err(_) => None,
+                };
+                match cached {
+                    Some(Key::Code(cached)) if *cached == code => None,
+                    _ => Some(Key::Code(code)),
+                }
+            }
         };
-        let code = language.to_str()?;
-        if self.entry.as_ref().is_none_or(|(cached, _)| cached != code) {
-            self.entry = Some((code.to_owned(), init(&language)?));
+        if let Some(key) = key {
+            let value = match get_language(py)?.cast::<PyString>() {
+                Ok(language) => Some(init(language)?),
+                Err(_) => None,
+            };
+            self.entry = Some((key, value));
         }
-        Ok(self.entry.as_mut().map(|(_, value)| value))
+        Ok(self.entry.as_mut().and_then(|(_, value)| value.as_mut()))
     }
 }
 
