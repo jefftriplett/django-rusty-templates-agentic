@@ -10,6 +10,8 @@ Use `capture_fallbacks()` to count calls from Rust to Python during compilation 
 
 Simple string substitutions and loops render faster in small contexts with extra layers added by `Context.push()`. ([#491](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/491))
 
+Rust now handles more Unicode titles, multilingual links, HTML truncation, localized numbers and dates, numeric filters, and admin URL formatting. Two new profiling scripts compare renders with Django and report Python calls during admin rendering. ([#492](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/492))
+
 ## 2026.12.1
 
 A loaded library that registers a built-in tag name such as `now` or `url` now replaces the built-in, `{% lorem ... random %}` follows `random.seed()`, and `wordcount` splits on U+001C to U+001F, all as in Django. ([#463](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/463))
