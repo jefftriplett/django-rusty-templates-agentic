@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 
 use html_escape::encode_quoted_attribute_to_string;
+use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 use pyo3::exceptions::{PyAttributeError, PyIndexError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -722,7 +723,7 @@ fn dictsort_key<'py>(
 }
 
 /// The order of `keys` that a stable sort gives: by Rust comparisons for
-/// strings, integers and floats of one type, and by Python's `sorted`
+/// strings, integers and losslessly comparable numbers, and by Python's `sorted`
 /// otherwise. Returns `None` when Django's filter would return `""`.
 fn dictsort_order(
     keys: &[Bound<'_, PyAny>],
@@ -755,22 +756,38 @@ fn dictsort_order(
     if keys
         .iter()
         .all(pyo3::types::PyAnyMethods::is_exact_instance_of::<PyInt>)
-        && let Ok(ints) = keys
+    {
+        if let Ok(ints) = keys
             .iter()
             .map(pyo3::types::PyAnyMethods::extract::<i64>)
             .collect::<PyResult<Vec<_>>>()
-    {
+        {
+            return Ok(Some(sort_by(&ints, reverse, Ord::cmp)));
+        }
+        let ints = keys
+            .iter()
+            .map(pyo3::types::PyAnyMethods::extract::<BigInt>)
+            .collect::<PyResult<Vec<_>>>()?;
         return Ok(Some(sort_by(&ints, reverse, Ord::cmp)));
     }
-    if keys
-        .iter()
-        .all(pyo3::types::PyAnyMethods::is_exact_instance_of::<PyFloat>)
-        && let Ok(floats) = keys
-            .iter()
-            .map(pyo3::types::PyAnyMethods::extract::<f64>)
-            .collect::<PyResult<Vec<_>>>()
-        && !floats.iter().any(|value| value.is_nan())
-    {
+    // Mixed numeric comparisons are exact up to 2^53. Larger integers
+    // may compare equal after conversion, changing the stable sort order.
+    let numeric = |key: &Bound<'_, PyAny>| {
+        if key.is_exact_instance_of::<PyFloat>() {
+            let value = key.extract::<f64>().ok()?;
+            (!value.is_nan()).then_some(value)
+        } else if key.is_exact_instance_of::<PyInt>() {
+            let value = key.extract::<i64>().ok()?;
+            if value.unsigned_abs() <= 1 << 53 {
+                value.to_f64()
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(floats) = keys.iter().map(numeric).collect::<Option<Vec<_>>>() {
         return Ok(Some(sort_by(&floats, reverse, |a, b| {
             a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
         })));

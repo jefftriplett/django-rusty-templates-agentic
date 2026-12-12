@@ -637,22 +637,31 @@ impl ResolveFilter for GetDigitFilter {
         context: &mut Context,
     ) -> ResolveResult<'t, 'py> {
         let argument = self.django.resolve_argument(py, template, context)?;
-        // Django converts both with `int()`. A negative value can index its
-        // minus sign, which raises, so those stay with Django.
         if let Some(position) = argument.value().and_then(integer_argument)
-            && let Some(value) = variable.as_ref().and_then(integer_argument)
-            && value >= 0
+            && let Some(input) = variable.as_ref()
         {
-            let digits = value.to_string();
-            let digit = match usize::try_from(position) {
-                // Django returns the converted value for a position below 1.
-                Err(_) | Ok(0) => value,
-                Ok(position) => digits
-                    .len()
-                    .checked_sub(position)
-                    .map_or(0, |index| i64::from(digits.as_bytes()[index] - b'0')),
+            let digits = if let Some(value) = integer_argument(input) {
+                if position < 1 {
+                    return Ok(Some(Content::Int(value.into())));
+                }
+                value.to_string()
+            } else if let Content::Py(value) = input
+                && value.is_exact_instance_of::<PyInt>()
+                && position > 0
+            {
+                // Respect Python's integer string conversion limit.
+                value.str()?.extract::<String>()?
+            } else {
+                return self.django.call(variable, argument, py, context);
             };
-            return Ok(Some(Content::Int(digit.into())));
+            let digit = usize::try_from(position)
+                .ok()
+                .and_then(|pos| digits.len().checked_sub(pos))
+                .map_or(b'0', |index| digits.as_bytes()[index]);
+            // Indexing the minus sign raises ValueError in Django.
+            if digit != b'-' {
+                return Ok(Some(Content::Int((digit - b'0').into())));
+            }
         }
         self.django.call(variable, argument, py, context)
     }
@@ -720,17 +729,17 @@ impl FileSizeStrings {
     }
 }
 
-/// Python's `round(n / divisor, 1)` for `n < 2⁵³`, where the division is
+/// Python's `round(n / divisor, 1)` for exactly representable `n`, where the division is
 /// exact: the nearest tenth, ties to even. Returns the integer part and the
 /// tenths digit.
 fn round_tenths(n: u64, divisor: u64) -> (u64, u64) {
-    let scaled = n * 10;
+    let scaled = (n % divisor) * 10;
     let mut tenths = scaled / divisor;
     let remainder = scaled % divisor;
     if remainder * 2 > divisor || (remainder * 2 == divisor && tenths % 2 == 1) {
         tenths += 1;
     }
-    (tenths / 10, tenths % 10)
+    (n / divisor + tenths / 10, tenths % 10)
 }
 
 impl ResolveFilter for FilesizeformatFilter {
@@ -743,7 +752,7 @@ impl ResolveFilter for FilesizeformatFilter {
     ) -> ResolveResult<'t, 'py> {
         // Django converts with `int()`, and a failure gives "0 bytes": `None`
         // and "" are the common ones, and other failures are left to it.
-        // Above 2⁵³, `bytes / unit` isn't exact.
+        // Division by a power of two is exact for up to 53 significant bits.
         let bytes = match Blank::of(variable.as_ref()) {
             Some(_) => Some(0),
             None => variable.as_ref().and_then(integer_argument),
@@ -752,7 +761,7 @@ impl ResolveFilter for FilesizeformatFilter {
             return self.django.resolve(variable, py, template, context);
         };
         let size = bytes.unsigned_abs();
-        if size >= 1 << 53 {
+        if size > 1 << 53 && 64 - size.leading_zeros() - size.trailing_zeros() > 53 {
             return self.django.resolve(variable, py, template, context);
         }
         let safe = match &variable {
