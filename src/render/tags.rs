@@ -1120,6 +1120,37 @@ impl Render for Tag {
 }
 
 impl For {
+    // Only look ahead to an unconditional first include. An earlier expression
+    // could change the loader cache before we reach the include.
+    fn cached_include_body(
+        &self,
+        py: Python<'_>,
+        template: TemplateString<'_>,
+        context: &mut Context,
+    ) -> PyResult<bool> {
+        use crate::parse::TokenTree;
+
+        let mut nodes = self.body.iter();
+        let Some(TokenTree::Tag(tag)) = nodes.find(|node| !matches!(node, TokenTree::Text(_)))
+        else {
+            return Ok(false);
+        };
+        let Tag::Include(include) = tag.as_ref() else {
+            return Ok(false);
+        };
+        if !crate::parse::callback_free(nodes.as_slice()) {
+            return Ok(false);
+        }
+        let name = match &include.template_name {
+            IncludeTemplateName::Text(text) => {
+                super::common::unescape_literal(template.content(text.at)).into_owned()
+            }
+            IncludeTemplateName::Relative(relative) => relative.path.clone(),
+            IncludeTemplateName::Variable(_) => return Ok(false),
+        };
+        context.pin_native_include(py, &include.engine, name, include.id)
+    }
+
     fn render_python_into(
         &self,
         iterable: &Bound<'_, PyAny>,
@@ -1150,6 +1181,28 @@ impl For {
         if self.reversed {
             list.reverse();
         }
+        // Resolve and exhaust the iterator before checking the cache. Empty
+        // branches and custom iterator side effects keep their usual order.
+        if context.formatting_context.is_some()
+            && self.variables.names.len() == 1
+            && self.cached_include_body(py, template, context)?
+            && let Some(result) = context.shadowed(py, |context| {
+                self.render_rows(py, template, context, rendered, std::mem::take(&mut list))
+            })?
+        {
+            return result;
+        }
+        self.render_rows(py, template, context, rendered, list)
+    }
+
+    fn render_rows(
+        &self,
+        py: Python<'_>,
+        template: TemplateString<'_>,
+        context: &mut Context,
+        rendered: &mut String,
+        list: Vec<Bound<'_, PyAny>>,
+    ) -> super::RenderIntoResult {
         let mut join = super::JoinResults::default();
         let scopes = context.scope_depth();
         context.push_for_loop(py, list.len());

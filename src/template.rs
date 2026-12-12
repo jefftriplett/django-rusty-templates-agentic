@@ -2809,8 +2809,35 @@ pub mod django_rusty_templates {
             let result = (|| {
                 let template = TemplateString(&self.template);
                 let mut join = crate::render::JoinResults::default();
-                for (index, node) in nodes.iter().enumerate() {
-                    match node.render_into(py, template, context, output) {
+                let mut index = 0;
+                let mut run_end = 0;
+                while let Some(node) = nodes.get(index) {
+                    // A sequence of output expressions has no assignments.
+                    // Read formatting flags once if Python cannot reach the
+                    // context. Short runs cost less than the reference check.
+                    let mut result = None;
+                    if context.formatting_context.is_some()
+                        && index >= run_end
+                        && nodes.len() - index >= 8
+                        && !matches!(node, TokenTree::Tag(_))
+                    {
+                        run_end = index
+                            + nodes[index..]
+                                .iter()
+                                .take_while(|n| !matches!(n, TokenTree::Tag(_)))
+                                .count();
+                        if run_end - index >= 8 {
+                            result = context.shadowed(py, |context| {
+                                for next in &nodes[index..run_end] {
+                                    next.render_into(py, template, context, output)?;
+                                }
+                                index = run_end - 1;
+                                Ok(())
+                            })?;
+                        }
+                    }
+                    match result.unwrap_or_else(|| node.render_into(py, template, context, output))
+                    {
                         Err(PyRenderError::InvalidTagResult(value)) => join.push(index, value),
                         Err(PyRenderError::PyErr(error)) => {
                             if self.engine.debug.load(Ordering::Relaxed) && !self.interop_fragment {
@@ -2833,6 +2860,7 @@ pub mod django_rusty_templates {
                         Err(error) => return Err(self.render_error(error).into()),
                         Ok(()) => {}
                     }
+                    index += 1;
                 }
                 join.finish(py)
             })();

@@ -1480,6 +1480,39 @@ impl Context {
         forloop_str.to_string()
     }
 
+    /// Pin the same child the include will use for the rest of this render.
+    /// Never run a loader or compiler just to decide whether to shadow a loop.
+    pub(crate) fn pin_native_include(
+        &mut self,
+        py: Python<'_>,
+        engine: &Engine,
+        name: String,
+        id: CycleId,
+    ) -> PyResult<bool> {
+        if name.contains('#') {
+            return Ok(false);
+        }
+        match self
+            .include_cache
+            .entry((id, IncludeTemplateKey::String(name)))
+        {
+            Entry::Occupied(entry) => entry.get().can_shadow_include(py),
+            Entry::Vacant(entry) => {
+                let (_, IncludeTemplateKey::String(name)) = entry.key() else {
+                    unreachable!()
+                };
+                let Some(child) = engine.cached_native_template(py, name) else {
+                    return Ok(false);
+                };
+                if !child.can_shadow_include(py)? {
+                    return Ok(false);
+                }
+                entry.insert(Gc::new(child));
+                Ok(true)
+            }
+        }
+    }
+
     pub fn get_or_insert_include(
         &mut self,
         py: Python,

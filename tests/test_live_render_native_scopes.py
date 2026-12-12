@@ -306,3 +306,58 @@ def test_include_signal_sees_and_changes_bindings():
         assert template.render(values()) == "[opaque]changedouter"
     finally:
         template_rendered.disconnect(receiver)
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_long_output_runs_follow_context_changes(retained):
+    source = LOAD + ("{% stash %}" if retained else "") + "{{ x }}|" * 15
+    source += "{% firstof 'after' as x %}" + "{{ x }}|" * 15 + "{% seen 'x' %}"
+
+    def change():
+        if retained:
+            STASH["context"].autoescape = False
+        return "<x>"
+
+    for engine_class in (DjangoEngine, Engine):
+        STASH.clear()
+        template = engine_class(libraries=LIBRARIES).from_string(source)
+        data = {"x": change}
+        output = template.render(
+            Context(data) if engine_class is DjangoEngine else data
+        )
+        assert (
+            output
+            == "[opaque]"
+            + ("<x>|" if retained else "&lt;x&gt;|") * 15
+            + "after|" * 15
+            + "after"
+        )
+
+
+@pytest.mark.parametrize(
+    "child", ["{{ forloop.counter }}:{{ row.name }}", "{% load live %}{% seen 'row' %}"]
+)
+def test_warm_include_loop(child):
+    options = dict(
+        libraries=LIBRARIES,
+        loaders=[
+            (
+                "django.template.loaders.cached.Loader",
+                [("django.template.loaders.locmem.Loader", {"item": child})],
+            )
+        ],
+    )
+    source = (
+        LOAD
+        + "{% for row in rows %} {% include 'item' %}{{ row.kind }}{% empty %}empty{% endfor %}{{ row }}"
+    )
+    compiled = Engine(**options).from_string(source)
+    expected = DjangoEngine(**options).from_string(source).render(Context(values()))
+    assert compiled.render(values()) == expected
+    output, calls = python_calls(lambda: compiled.render(values()), {"push"})
+    assert output == expected
+    assert compiled.render({"rows": []}) == "[opaque]empty"
+    if "seen" in child:
+        assert len(calls) >= len(values()["rows"])
+    else:
+        assert len(calls) < len(values()["rows"])
