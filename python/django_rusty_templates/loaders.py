@@ -20,7 +20,7 @@ class LoaderOrigin(Origin):
         return self._native_origin.loader_name
 
 
-class LoaderView(BaseLoader):
+class Loader(BaseLoader):
     def __init__(self, native):
         self._native = native
 
@@ -58,11 +58,14 @@ class LoaderView(BaseLoader):
         self._native.reset()
 
 
-class CachedLoaderView(LoaderView, CachedLoader):
+LoaderView = Loader
+
+
+class CachedLoaderView(Loader, CachedLoader):
     pass
 
 
 def wrap_loader(native):
     if native.is_cached:
         return CachedLoaderView(native)
-    return LoaderView(native)
+    return Loader(native)

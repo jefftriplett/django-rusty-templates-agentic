@@ -249,6 +249,10 @@ class NativeParser(Parser):
         # Where each token starts in the source, which Django only keeps in
         # debug mode. Kept here so it's freed with the parser.
         self.starts = {token: token.position[0] for token in tokens}
+        # Django stores its token stack in reverse. A compiler can edit,
+        # insert or remove future tokens without changing the source.
+        self.original = [(t, t.token_type, t.contents) for t in reversed(tokens)]
+        self.changed_tokens = False
         if not engine.debug:
             for token in tokens:
                 token.position = None
@@ -274,6 +278,13 @@ class NativeParser(Parser):
 
     def next_token(self):
         token = super().next_token()
+        index = len(self.tokens)
+        if index >= len(self.original) or self.original[index] != (
+            token,
+            token.token_type,
+            token.contents,
+        ):
+            self.changed_tokens = True
         self.variable_token = token if token.token_type is TokenType.VAR else None
         return token
 
@@ -373,6 +384,10 @@ class NativeParser(Parser):
         if self.parse_depth:
             return nodes
         self.inspection_nodes = nodes
+        # Recompiling a span from the original source would undo edits,
+        # including changes nested inside a stock control-flow node.
+        if self.changed_tokens:
+            return nodes
         return self.group_nodes(nodes)
 
     def group_nodes(self, nodes):
@@ -502,13 +517,19 @@ class NativeParser(Parser):
             del unchecked.is_var
         # A compiler may consume a block or perform lookahead and push a token
         # back. The next remaining token identifies its actual consumed span.
-        end = self.starts[self.tokens[-1]] if self.tokens else len(self.source)
+        end = self.starts.get(self.tokens[-1]) if self.tokens else len(self.source)
+        if end is None:
+            self.changed_tokens = True
         if token.contents.startswith("load ") and token.token_type.value == 2:
             self.load_prefix += "{% " + token.contents + " %}"
         if type(node) is ExtendsNode:
             node.__class__ = NativeExtendsNode
             node.parent_name = ParentExpression(node.parent_name)
-        if type(node) is VariableNode and not version_specific(token.contents):
+        if (
+            not self.changed_tokens
+            and type(node) is VariableNode
+            and not version_specific(token.contents)
+        ):
             node = NativeVariableNode(node, self.native_engine)
         if hasattr(node, "_native_end"):
             # A compiler returned a node it returned before, as `{% cycle %}`
@@ -627,10 +648,18 @@ class InteropTemplate(Template):
         return super().render(context)
 
 
-def compile_template(source, engine, filename=None, template_name=None):
+def compile_template(
+    source, engine, filename=None, template_name=None, native_origin=None
+):
+    if native_origin is not None:
+        from .loaders import LoaderOrigin, wrap_loader
+
+        origin = LoaderOrigin(native_origin, wrap_loader(native_origin.loader))
+    else:
+        origin = Origin(filename or "<unknown source>", template_name=template_name)
     return InteropTemplate(
         source,
-        origin=Origin(filename or "<unknown source>", template_name=template_name),
+        origin=origin,
         name=template_name,
         engine=engine,
     )

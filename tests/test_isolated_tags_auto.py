@@ -78,6 +78,13 @@ def loader(parser, token):
     return EchoNode(type(parser.origin.loader).__name__)
 
 
+def read_source(parser, token):
+    origin = parser.origin
+    if origin.loader is None:
+        return EchoNode("none")
+    return EchoNode(origin.loader.get_contents(origin))
+
+
 def rewrite(parser, token):
     parser.tokens[-1].contents = "rewritten"
     return EchoNode("rewrite")
@@ -142,6 +149,7 @@ COMPILERS = [
     renamed,
     inside,
     loader,
+    read_source,
     rewrite,
     replace,
     inject,
@@ -240,47 +248,56 @@ def test_compilers_that_need_djangos_parser_get_it(calls, source, output, debug)
     assert template.render(values()) == expected
 
 
-# These compilers get Django's parser too. An engine without the option
-# already differs from Django for them (#477), and "auto" must not add to
-# that. The second item is what Rusty gives today, and the third is Django's.
-SAME_AS_DEFAULT = [
-    ("{% load auto %}{% loader %}", "[NoneType:]", "[Loader:]"),
-    (
-        "{% load auto %}{% rewrite %}{{ row }}|{{ row }}",
-        "[rewrite:]x|x",
-        "[rewrite:]|x",
-    ),
-    ("{% load auto %}{% replace %}{{ row }}", KeyError, "[replace:]replaced"),
-    ("{% load auto %}{% inject %}{{ row }}", KeyError, "[inject:]injectedx"),
-    ("{% load auto %}{% drop %}{{ row }}!", "[drop:]x!", "[drop:]x"),
-]
-
-
-def outcome(engine):
-    try:
-        template = engine.get_template("page.html")
-    except Exception as error:
-        return type(error)
-    assert not template._is_native
-    return template.render(values())
-
-
-@pytest.mark.parametrize(("source", "today", "output"), SAME_AS_DEFAULT)
-def test_tripped_compilers_behave_as_they_do_without_the_option(
-    calls, source, today, output
-):
-    django, rusty = engines(source)
+@pytest.mark.parametrize("debug", [False, True])
+@pytest.mark.parametrize(
+    ("body", "output"),
+    [
+        ("{% rewrite %}{{ row }}|{{ row }}", "[rewrite:]|x"),
+        ("{% replace %}{{ row }}", "[replace:]replaced"),
+        ("{% inject %}{{ row }}", "[inject:]injectedx"),
+        ("{% drop %}{{ row }}!", "[drop:]x"),
+        ("{% if on %}{% rewrite %}{{ row }}{% endif %}", "[rewrite:]"),
+    ],
+)
+def test_compiler_token_edits_survive_region_compilation(calls, body, output, debug):
+    source = "{% load auto %}" + body
+    django, rusty = engines(source, debug)
     assert django.get_template("page.html").render(Context(values())) == output
     default = Engine(
         libraries=LIBRARIES,
         builtins=[MODULE],
+        debug=debug,
         loaders=[("django.template.loaders.locmem.Loader", {"page.html": source})],
     )
-    assert outcome(default) == today
-    calls.clear()
-    assert outcome(rusty) == today
-    # Once in isolation, and again on Django's parser.
-    assert len(calls) >= 2
+    for engine in (default, rusty):
+        template = engine.get_template("page.html")
+        assert not template._is_native
+        assert template.render(values()) == output
+
+
+def test_compiler_sees_loader(calls):
+    source = "{% load auto %}{% loader %}"
+    django, rusty = engines(source)
+    assert django.get_template("page.html").render(Context(values())) == "[Loader:]"
+    assert rusty.get_template("page.html").render(values()) == "[Loader:]"
+
+
+@pytest.mark.parametrize("cached", [True, False])
+@pytest.mark.parametrize("auto", [True, False])
+def test_compiler_reads_from_selected_loader(cached, auto):
+    source = "{% read_source %}"
+    loaders = [
+        ("django.template.loaders.locmem.Loader", {}),
+        ("django.template.loaders.locmem.Loader", {"page.html": source}),
+    ]
+    if cached:
+        loaders = [("django.template.loaders.cached.Loader", loaders)]
+    options = {"builtins": [MODULE], "loaders": loaders}
+    engine = Engine(**options, **({"isolated_tags": "auto"} if auto else {}))
+    expected = DjangoEngine(**options).get_template("page.html").render(Context())
+    for _ in range(2):
+        assert engine.get_template("page.html").render({}) == expected == f"[{source}:]"
+    assert engine.from_string(source).render({}) == "[none:]"
 
 
 def test_fallback_runs_the_compilers_again(calls):

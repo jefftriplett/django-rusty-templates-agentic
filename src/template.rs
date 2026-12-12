@@ -402,7 +402,12 @@ pub mod django_rusty_templates {
                 Lookup::Cached(template) => template,
                 // Compile without the loader lock, as the engine's `get_template` does.
                 source @ Lookup::Source { .. } => {
-                    let template = source.into_template(py, &template_name, self.engine.clone())?;
+                    let template = source.into_template(
+                        py,
+                        &template_name,
+                        self.engine.clone(),
+                        &self.path,
+                    )?;
                     self.with_loader(py, |loader| {
                         loader.cache_template(py, &template_name, &template, &self.engine)
                     })?;
@@ -988,7 +993,8 @@ pub mod django_rusty_templates {
         // from this engine, so the loaders must be unlocked while it runs.
         drop(loaders);
         if let Some((index, lookup)) = found {
-            let mut template = lookup.into_template(py, &template_name, engine.clone())?;
+            let mut template =
+                lookup.into_template(py, &template_name, engine.clone(), &[index])?;
             let mut loaders = engine
                 .template_loaders
                 .lock_py_attached(py)
@@ -1366,17 +1372,17 @@ pub mod django_rusty_templates {
             origin: Bound<'py, PyAny>,
             name: &str,
         ) -> PyResult<Bound<'py, PyAny>> {
+            let loader = origin.getattr("loader")?.getattr("_native")?;
+            let loader = loader.extract::<PyRef<'_, LoaderView>>()?;
             let mut template = Template::new(
                 py,
                 source,
                 PathBuf::from(origin.getattr("name")?.extract::<String>()?),
                 name,
                 self.engine.clone(),
+                (&loader.path, &[]),
             )?;
-            let loader = origin.getattr("loader")?.getattr("_native")?;
-            template
-                .loader_path
-                .clone_from(&loader.extract::<PyRef<'_, LoaderView>>()?.path);
+            template.loader_path.clone_from(&loader.path);
             if let Some(renderer) = &template.python_renderer {
                 renderer.bind(py).call_method1("bind_origin", (origin,))?;
                 return Ok(renderer.bind(py).clone());
@@ -1612,7 +1618,14 @@ pub mod django_rusty_templates {
             filename: Option<PathBuf>,
             template_name: Option<String>,
         ) -> PyResult<Template> {
-            Template::compile(py, source, filename, template_name, self.engine.clone())
+            Template::compile(
+                py,
+                source,
+                filename,
+                template_name,
+                self.engine.clone(),
+                (&[], &[]),
+            )
         }
 
         /// Render the template specified by `template_name` with the given context.
@@ -2088,6 +2101,7 @@ pub mod django_rusty_templates {
             filename: Option<PathBuf>,
             template_name: Option<String>,
             engine: Gc<Engine>,
+            loader_path: (&[usize], &[usize]),
         ) -> PyResult<Self> {
             let mut parser = Parser::new(
                 py,
@@ -2106,6 +2120,20 @@ pub mod django_rusty_templates {
                     if error.fallback() == Fallback::Django =>
                 {
                     crate::fallbacks::record("parser", "django");
+                    // Cached lookups keep a relative path. Only the Python
+                    // compiler needs the full origin before cache insertion.
+                    let (prefix, suffix) = loader_path;
+                    let origin = filename
+                        .as_ref()
+                        .filter(|_| !prefix.is_empty())
+                        .map(|path| Origin {
+                            name: path.to_string_lossy().into_owned(),
+                            template_name: template_name.clone(),
+                            loader: Some(LoaderView {
+                                engine: engine.clone(),
+                                path: [prefix, suffix].concat(),
+                            }),
+                        });
                     python_renderer = Some(Gc::new(
                         py.import("django_rusty_templates.interop")?
                             .getattr("compile_template")?
@@ -2118,6 +2146,7 @@ pub mod django_rusty_templates {
                                     .as_ref()
                                     .map(|path| path.to_string_lossy().into_owned()),
                                 template_name.as_deref(),
+                                origin,
                             ))?
                             .unbind(),
                     ));
@@ -2182,6 +2211,7 @@ pub mod django_rusty_templates {
             filename: PathBuf,
             template_name: &str,
             engine: Gc<Engine>,
+            loader_path: (&[usize], &[usize]),
         ) -> PyResult<Self> {
             Self::compile(
                 py,
@@ -2189,6 +2219,7 @@ pub mod django_rusty_templates {
                 Some(filename),
                 Some(template_name.to_string()),
                 engine,
+                loader_path,
             )
         }
 
@@ -2197,7 +2228,7 @@ pub mod django_rusty_templates {
             template: String,
             engine: Gc<Engine>,
         ) -> PyResult<Self> {
-            Self::compile(py, &template, None, None, engine)
+            Self::compile(py, &template, None, None, engine, (&[], &[]))
         }
 
         pub fn render(&self, py: Python<'_>, context: &mut Context) -> RenderResult<'_> {
@@ -3379,8 +3410,15 @@ mod tests {
             let engine = Gc::new(Engine::empty());
             let template_string = std::fs::read_to_string(&filename).unwrap();
             let error = temp_env::with_var("NO_COLOR", Some("1"), || {
-                Template::new(py, &template_string, filename, "parse_error.txt", engine)
-                    .unwrap_err()
+                Template::new(
+                    py,
+                    &template_string,
+                    filename,
+                    "parse_error.txt",
+                    engine,
+                    (&[], &[]),
+                )
+                .unwrap_err()
             });
 
             let error_string = format!(

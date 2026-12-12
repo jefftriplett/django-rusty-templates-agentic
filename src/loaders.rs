@@ -481,6 +481,7 @@ impl Lookup {
         py: Python<'_>,
         template_name: &str,
         engine: Gc<Engine>,
+        loader_prefix: &[usize],
     ) -> PyResult<Template> {
         match self {
             Self::Cached(template) => Ok(template),
@@ -489,7 +490,14 @@ impl Lookup {
                 path,
                 loader_path,
             } => {
-                let mut template = Template::new(py, &contents, path, template_name, engine)?;
+                let mut template = Template::new(
+                    py,
+                    &contents,
+                    path,
+                    template_name,
+                    engine,
+                    (loader_prefix, &loader_path),
+                )?;
                 template.set_loader_path(loader_path);
                 Ok(template)
             }
@@ -519,7 +527,7 @@ mod tests {
         template_name: &str,
         engine: Gc<Engine>,
     ) -> Result<PyResult<Template>, LoaderError> {
-        Ok(found?.and_then(|lookup| lookup.into_template(py, template_name, engine)))
+        Ok(found?.and_then(|lookup| lookup.into_template(py, template_name, engine, &[])))
     }
 
     impl GetTemplate for &FileSystemLoader {
@@ -567,7 +575,7 @@ mod tests {
             Ok(self
                 .find_template(py, template_name, &engine)?
                 .and_then(|lookup| {
-                    let template = lookup.into_template(py, template_name, engine.clone())?;
+                    let template = lookup.into_template(py, template_name, engine.clone(), &[])?;
                     let path = template.loader_path.clone();
                     self.cache_template(py, template_name, &template, &path, &engine)?;
                     Ok(template)
