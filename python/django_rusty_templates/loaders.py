@@ -82,7 +82,8 @@ class ExternalLoaderView(Loader):
             yield origin
 
     def get_dirs(self):
-        return self._native.external.get_dirs()
+        get_dirs = getattr(self._native.external, "get_dirs", None)
+        return () if get_dirs is None else get_dirs()
 
     def reset(self):
         self._native.external.reset()

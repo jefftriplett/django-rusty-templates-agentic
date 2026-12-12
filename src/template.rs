@@ -181,13 +181,13 @@ pub mod django_rusty_templates {
             operation(loader_at(&mut loaders, &self.path))
         }
 
-        fn name(&self, py: Python<'_>) -> &'static str {
+        fn name(&self, py: Python<'_>) -> std::borrow::Cow<'static, str> {
             self.with_loader(py, |loader| match loader {
-                Loader::FileSystem(_) => "django.template.loaders.filesystem.Loader",
-                Loader::AppDirs(_) => "django.template.loaders.app_directories.Loader",
-                Loader::Cached(_) => "django.template.loaders.cached.Loader",
-                Loader::LocMem(_) => "django.template.loaders.locmem.Loader",
-                Loader::External(_) => "external.Loader",
+                Loader::FileSystem(_) => "django.template.loaders.filesystem.Loader".into(),
+                Loader::AppDirs(_) => "django.template.loaders.app_directories.Loader".into(),
+                Loader::Cached(_) => "django.template.loaders.cached.Loader".into(),
+                Loader::LocMem(_) => "django.template.loaders.locmem.Loader".into(),
+                Loader::External(loader) => loader.name.clone().into(),
             })
         }
     }
@@ -590,7 +590,6 @@ pub mod django_rusty_templates {
         name: String,
         #[pyo3(get)]
         template_name: Option<String>,
-        #[pyo3(get)]
         loader: Option<LoaderView>,
         custom_source: Option<Gc<Py<PyAny>>>,
     }
@@ -646,14 +645,24 @@ pub mod django_rusty_templates {
             self.matches(other)
         }
         #[getter]
+        fn loader<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+            let Some(view) = &self.loader else {
+                return Ok(None);
+            };
+            let native = view.clone().into_pyobject(py)?.into_any();
+            // Use the same unlocked source lookup as engine.template_loaders.
+            if self.custom_source.is_some() {
+                return py
+                    .import("django_rusty_templates.loaders")?
+                    .call_method1("wrap_loader", (native,))
+                    .map(Some);
+            }
+            Ok(Some(native))
+        }
+
+        #[getter]
         fn loader_name(&self, py: Python<'_>) -> Option<String> {
-            self.loader.as_ref().map(|view| {
-                view.with_loader(py, |loader| match loader {
-                    Loader::External(loader) => Some(loader.name.clone()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| view.name(py).to_owned())
-            })
+            self.loader.as_ref().map(|view| view.name(py).into_owned())
         }
     }
 

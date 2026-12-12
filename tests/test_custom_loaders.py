@@ -107,3 +107,20 @@ def test_extends_skips_custom_origin(engine_class):
     ]
     engine = engine_class(loaders=[(CACHED, loaders)])
     assert engine.get_template("base").render(Context()) == "outer [child]"
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_origin_loader_lookup_and_collection(cached):
+    import gc
+    import weakref
+
+    loaders = [(CUSTOM, {"page": "one", "other": "two"}, [])]
+    engine = Engine(loaders=[(CACHED, loaders)] if cached else loaders)
+    template = engine.get_template("page")
+    loader = template.origin.loader
+    instance = weakref.ref(loader.external)
+    assert list(engine.template_loaders[0].get_dirs()) == []
+    assert loader.get_template("other").render({}) == "two"
+    del engine, template, loader
+    gc.collect()
+    assert instance() is None
