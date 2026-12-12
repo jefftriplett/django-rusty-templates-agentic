@@ -12,7 +12,7 @@ use pyo3::exceptions::PyKeyError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyList, PyString};
+use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
 static BASE_CONTEXT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static CONTEXT_DICT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -231,4 +231,135 @@ pub fn push(context: &Bound<'_, PyAny>) -> PyResult<()> {
 /// What `ContextDict.__exit__` does for a layer `push` added.
 pub fn pop(context: &Bound<'_, PyAny>) -> PyResult<()> {
     context.call_method0(intern!(context.py(), "pop")).map(drop)
+}
+
+type Bindings = Vec<(String, Py<PyAny>)>;
+
+/// Bound the speculative key checks so sparse reads stay cheap.
+pub const MAX_BINDINGS: usize = 64;
+
+#[derive(Debug)]
+enum Input {
+    Text,
+    Sequence,
+}
+
+impl Input {
+    fn accepts(&self, value: &Bound<'_, PyAny>) -> bool {
+        match self {
+            Self::Text => value.is_exact_instance_of::<PyString>(),
+            Self::Sequence => {
+                let plain = |item: Bound<'_, PyAny>| item.is_exact_instance_of::<PyString>();
+                if let Ok(list) = value.cast_exact::<PyList>() {
+                    list.iter().all(plain)
+                } else if let Ok(tuple) = value.cast_exact::<PyTuple>() {
+                    tuple.iter().all(plain)
+                } else {
+                    false
+                }
+            }
+        }
+    }
+}
+
+/// Root names for direct substitutions and single-name loops. Cache only
+/// the template's requirements, never values from a particular render.
+#[derive(Debug)]
+pub struct StringInputs(Box<[(String, Input)]>);
+
+impl StringInputs {
+    pub fn collect(nodes: &[crate::parse::TokenTree], source: &str) -> Option<Self> {
+        use crate::parse::{Tag, TagElement, TokenTree};
+        let template = dtl_lexer::types::TemplateString(source);
+        let mut inputs = std::collections::HashMap::new();
+        let mut add = |node: &TokenTree, local: Option<&str>| match node {
+            TokenTree::Text(_) => Some(()),
+            TokenTree::Variable(variable) => {
+                let name = template.content(variable.at);
+                if name.contains('.') {
+                    return None;
+                }
+                if Some(name) != local {
+                    inputs.entry(name).or_insert(Input::Text);
+                }
+                Some(())
+            }
+            _ => None,
+        };
+        let mut sequences = Vec::new();
+        for node in nodes {
+            let Some(Tag::For(tag)) = node.as_tag() else {
+                add(node, None)?;
+                continue;
+            };
+            let [local] = tag.variables.names.as_slice() else {
+                return None;
+            };
+            let TagElement::Variable(variable) = &tag.iterable.iterable else {
+                return None;
+            };
+            let name = template.content(variable.at);
+            if name.contains('.') {
+                return None;
+            }
+            sequences.push(name);
+            for child in &tag.body {
+                add(child, Some(local))?;
+            }
+            for child in tag.empty.iter().flatten() {
+                add(child, None)?;
+            }
+        }
+        for name in sequences {
+            if matches!(inputs.insert(name, Input::Sequence), Some(Input::Text)) {
+                return None;
+            }
+        }
+        Some(Self(
+            inputs
+                .into_iter()
+                .map(|(key, kind)| (key.to_owned(), kind))
+                .collect(),
+        ))
+    }
+
+    pub fn bind(&self, dicts: &Bound<'_, PyList>) -> PyResult<Option<Bindings>> {
+        let py = dicts.py();
+        // Checking all keys prevents speculative lookups from invoking a
+        // custom key's equality hook. Keep that check bounded on large inputs.
+        let mut remaining = MAX_BINDINGS;
+        let mut layers = Vec::new();
+        for layer in dicts.iter().rev() {
+            let Some(dict) = plain_layer(&layer)? else {
+                return Ok(None);
+            };
+            let Some(left) = remaining.checked_sub(dict.len()) else {
+                return Ok(None);
+            };
+            remaining = left;
+            if !dict
+                .iter()
+                .all(|(key, _)| key.is_exact_instance_of::<PyString>())
+            {
+                return Ok(None);
+            }
+            layers.push(dict.clone());
+        }
+        let mut bindings = Vec::with_capacity(self.0.len());
+        for (name, kind) in &self.0 {
+            let key = super::common::interned_name(py, name);
+            let Some(value) = layers
+                .iter()
+                .find_map(|layer| layer.get_item(&key).transpose())
+                .transpose()?
+            else {
+                return Ok(None);
+            };
+            if !kind.accepts(&value) {
+                return Ok(None);
+            }
+            bindings.push((name.clone(), value.unbind()));
+        }
+        Ok(Some(bindings))
+    }
 }
