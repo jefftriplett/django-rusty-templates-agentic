@@ -665,11 +665,11 @@ def compile_template(
     )
 
 
-def find_template(engine, name, skip=None):
+def find_template(engine, name, skip=None, native=False, loaders=None):
     # Base loader implements Django's origin skip semantics, including extending
     # the same filename from an earlier directory in the loader search order.
     tried = []
-    for loader in engine.template_loaders:
+    for loader in engine.template_loaders if loaders is None else loaders:
         try:
             key = loader.cache_key(name, skip) if loader.is_cached else None
             if key is not None:
@@ -681,7 +681,11 @@ def find_template(engine, name, skip=None):
                 if isinstance(cached, TemplateDoesNotExist):
                     raise copy_exception(cached)
                 if isinstance(cached, NativeTemplate):
-                    template = cached if cached._is_native else cached._django_template
+                    template = (
+                        cached
+                        if native or cached._is_native
+                        else cached._django_template
+                    )
                     return template, cached.origin
             loader_tried = []
             for origin in loader.get_template_sources(name):
@@ -694,11 +698,17 @@ def find_template(engine, name, skip=None):
                     tried.append((origin, "Source does not exist"))
                     loader_tried.append((origin.name, "Source does not exist"))
                     continue
-                template = engine._compile_loaded_template(contents, origin, name)
+                template = engine._compile_loaded_template(
+                    contents, origin, name, native
+                )
                 if key is not None:
                     loader._cache_template(key, template)
                     cached = loader.get_template_cache[key]
-                    template = cached if cached._is_native else cached._django_template
+                    template = (
+                        cached
+                        if native or cached._is_native
+                        else cached._django_template
+                    )
                     return template, origin
                 return template, origin
             if key is not None:

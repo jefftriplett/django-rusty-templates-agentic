@@ -101,6 +101,7 @@ TEMPLATES = [
 
 * **Built-in tags.** All of Django's built-in tags (`defaulttags` and `loader_tags`), including `querystring`, `partialdef` and `partial` on the Django versions that have them.
 * **Built-in filters.** All 57 of Django's built-in filters.
+* **Template loaders.** Custom Django loaders can supply templates through `get_template_sources()` and `get_contents()`, including inside the cached loader. Rust compiles the returned source. Loader classes that only implement a custom `get_template()` need the source methods to work with this engine.
 * **Stock libraries.** The tags from `{% load i18n %}`, `{% load l10n %}`, `{% load tz %}`, `{% load static %}` and `{% load cache %}`, and the filters from `{% load l10n %}` (`localize`, `unlocalize`), `{% load tz %}` (`localtime`, `utc`, `timezone`), `{% load i18n %}` (`language_name`, `language_name_local`, `language_name_translated`, `language_bidi`) and all of `{% load humanize %}` (`intcomma`, `intword`, `ordinal`, `apnumber`, `naturalday`, `naturaltime`). The admin URL filters `admin_urlname` and `admin_urlquote` handle common model names and primary keys in Rust. A library that registers its own filters under these names keeps them.
 * **Admin and flatpages tags.** The admin's inclusion tags (`submit_row`, `result_list`, `pagination`, `admin_actions`, the object tools and the rest), `get_admin_log` and `get_flatpages` compile natively, so the admin's change form, change list and index pages no longer fall back to Django's parser. Their functions and queries still run in Python, with the live context.
 
@@ -396,6 +397,10 @@ runs, and its template goes back to Django's parser when the compiler:
 
 A template that uses a tag whose compiler sets `rusty_requires_full_parser`
 isn't tried at all.
+
+When a custom compiler changes the token stream, Rusty keeps the parsed nodes
+so recompiling from the original text cannot undo the edit. A compiler can
+also read the selected loader through `parser.origin.loader`.
 
 Going back to Django's parser compiles the template again, so every custom
 compiler that already ran for it runs a second time. A compiler that counts its

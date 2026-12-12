@@ -35,11 +35,17 @@ class Loader(BaseLoader):
         return [wrap_loader(loader) for loader in self._native.loaders]
 
     def get_dirs(self):
+        if self._native.is_cached and self._native.has_external:
+            return [
+                directory for loader in self.loaders for directory in loader.get_dirs()
+            ]
         return self._native.get_dirs()
 
     def get_template(self, template_name, skip=None):
-        if skip:
-            raise NotImplementedError("Skipping template origins is not supported yet.")
+        if skip or self._native.has_external:
+            from .interop import find_template
+
+            return find_template(self.engine, template_name, skip, loaders=[self])[0]
         return self._native.get_template(template_name)
 
     def get_template_sources(self, template_name):
@@ -65,7 +71,26 @@ class CachedLoaderView(Loader, CachedLoader):
     pass
 
 
+class ExternalLoaderView(Loader):
+    """Preserve a custom loader's original source object for get_contents()."""
+
+    def get_template_sources(self, template_name):
+        for source in self._native.external.get_template_sources(template_name):
+            origin = LoaderOrigin(
+                self._native._origin(str(source.name), template_name, source), self
+            )
+            yield origin
+
+    def get_dirs(self):
+        return self._native.external.get_dirs()
+
+    def reset(self):
+        self._native.external.reset()
+
+
 def wrap_loader(native):
     if native.is_cached:
         return CachedLoaderView(native)
+    if native.has_external:
+        return ExternalLoaderView(native)
     return Loader(native)

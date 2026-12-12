@@ -1,4 +1,4 @@
-use crate::gc::{Gc, Trace};
+use crate::gc::{Gc, GcOnceLock, Trace};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -390,11 +390,18 @@ impl LocMemLoader {
     }
 }
 #[derive(Debug)]
-pub struct ExternalLoader {}
+pub struct ExternalLoader {
+    pub name: String,
+    pub class: Py<PyAny>,
+    pub args: Vec<Py<PyAny>>,
+    pub instance: GcOnceLock<Py<PyAny>>,
+}
 
-impl ExternalLoader {
-    fn find_template(&self) -> Result<PyResult<Lookup>, LoaderError> {
-        std::todo!() // Bail here because it does not make much sense to convert from PyErr to empty LoaderError
+impl Trace for ExternalLoader {
+    fn trace(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.class.trace(visit)?;
+        self.args.trace(visit)?;
+        self.instance.trace(visit)
     }
 }
 
@@ -404,11 +411,18 @@ pub enum Loader {
     AppDirs(AppDirsLoader),
     Cached(CachedLoader),
     LocMem(LocMemLoader),
-    #[expect(dead_code, reason = "external loaders are not wired up yet")]
-    External(ExternalLoader),
+    External(Gc<ExternalLoader>),
 }
 
 impl Loader {
+    pub fn has_external(&self) -> bool {
+        match self {
+            Self::External(_) => true,
+            Self::Cached(loader) => loader.loaders.iter().any(Self::has_external),
+            _ => false,
+        }
+    }
+
     /// Find `template_name` without compiling it.
     ///
     /// Compiling can run Python tag compile functions, which may load other
@@ -425,7 +439,10 @@ impl Loader {
             Self::AppDirs(_) => AppDirsLoader::find_template(py, template_name, engine),
             Self::Cached(loader) => loader.find_template(py, template_name, engine),
             Self::LocMem(loader) => loader.find_template(template_name),
-            Self::External(loader) => loader.find_template(),
+            // Python loader methods must never run under the loader lock.
+            Self::External(_) => Ok(Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "Custom loaders require the unlocked loader interface",
+            ))),
         }
     }
 
