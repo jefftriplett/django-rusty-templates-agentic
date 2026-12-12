@@ -1875,6 +1875,7 @@ pub mod django_rusty_templates {
         inspection_nodes: InspectionNodes,
         django_renderer: InspectionNodes,
         fallback_blocks: InspectionNodes,
+        string_inputs: OnceLock<Option<crate::render::live::StringInputs>>,
         native_blocks: OnceLock<HashMap<String, Gc<Vec<TokenTree>>>>,
         partial_data: InspectionNodes,
     }
@@ -1885,6 +1886,7 @@ pub mod django_rusty_templates {
                 inspection_nodes: InspectionNodes(GcOnceLock::new()),
                 django_renderer: InspectionNodes(GcOnceLock::new()),
                 fallback_blocks: InspectionNodes(GcOnceLock::new()),
+                string_inputs: OnceLock::new(),
                 native_blocks: OnceLock::new(),
                 partial_data,
             }
@@ -3013,34 +3015,44 @@ pub mod django_rusty_templates {
         }
     }
 
-    /// The caller's dict inside `Context(dict)`, when the context is still in
-    /// that shape: exactly `Context`, holding Django's built-in names and the
-    /// caller's dict, which `Context.__init__` stores without copying. Reading
-    /// it lazily skips `flatten()`, which copied every key on every render.
-    /// `None` for anything else, such as a pushed context or changed
-    /// built-ins, which need the live context stack.
-    fn plain_context_dict<'py>(
+    enum ContextInput<'py> {
+        /// Django stores the caller's dictionary directly in Context(dict).
+        Plain(Bound<'py, PyDict>),
+        /// A small stack that may be eligible for native string bindings.
+        Layers(Bound<'py, PyList>),
+        Other,
+    }
+
+    fn context_input<'py>(
         py: Python<'py>,
         context: &Bound<'py, PyAny>,
         context_class: &Bound<'py, PyAny>,
-    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+    ) -> PyResult<ContextInput<'py>> {
         if !context.get_type().is(context_class) {
-            return Ok(None);
+            return Ok(ContextInput::Other);
         }
         let Ok(dicts) = context
             .getattr(intern!(py, "dicts"))?
             .cast_into_exact::<PyList>()
         else {
-            return Ok(None);
+            return Ok(ContextInput::Other);
         };
         if dicts.len() != 2 {
-            return Ok(None);
+            // The caller's data is usually the largest layer. Reject it
+            // before inspecting the template or walking the stack.
+            if dicts.len() > 2
+                && let Ok(data) = dicts.get_item(1)?.cast_into::<PyDict>()
+                && data.len() <= crate::render::live::MAX_BINDINGS
+            {
+                return Ok(ContextInput::Layers(dicts));
+            }
+            return Ok(ContextInput::Other);
         }
         let (Ok(builtins), Ok(dict)) = (
             dicts.get_item(0)?.cast_into_exact::<PyDict>(),
             dicts.get_item(1)?.cast_into_exact::<PyDict>(),
         ) else {
-            return Ok(None);
+            return Ok(ContextInput::Other);
         };
         let is_builtin = |name: &Bound<'py, PyString>, expected: &Bound<'py, PyAny>| {
             builtins
@@ -3051,7 +3063,11 @@ pub mod django_rusty_templates {
             && is_builtin(intern!(py, "True"), PyBool::new(py, true).as_any())?
             && is_builtin(intern!(py, "False"), PyBool::new(py, false).as_any())?
             && is_builtin(intern!(py, "None"), &py.None().into_bound(py))?;
-        Ok(standard.then_some(dict))
+        Ok(if standard {
+            ContextInput::Plain(dict)
+        } else {
+            ContextInput::Other
+        })
     }
 
     impl Template {
@@ -3145,12 +3161,9 @@ pub mod django_rusty_templates {
                         .getattr("template")
                         .is_ok_and(|template| !template.is_none())
                 });
-            // A plain Context can read its caller dict lazily. Keep other
-            // unbound contexts live so callbacks can mutate any layer and
-            // later lookups still see Django's scope and shadowing rules.
-            let plain_input = match &context {
-                Some(input) if is_django_context => plain_context_dict(py, input, context_class)?,
-                _ => None,
+            let input_kind = match &context {
+                Some(input) if is_django_context => context_input(py, input, context_class)?,
+                _ => ContextInput::Other,
             };
             if is_django_context
                 && processor_index.is_none()
@@ -3159,11 +3172,31 @@ pub mod django_rusty_templates {
                 // Subclasses overriding flatten() rely on the snapshot bridge.
                 && (self.has_python_callbacks
                     || (!already_bound
-                        && plain_input.is_none()
+                        && !matches!(input_kind, ContextInput::Plain(_))
                         && (input.get_type().is(context_class)
                             || input.get_type().getattr(intern!(py, "flatten"))?
                                 .is(&context_class.getattr(intern!(py, "flatten"))?))))
             {
+                // Only snapshot when the entire render is known to run
+                // without callbacks. Signals can mutate the original stack.
+                if !self.has_python_callbacks
+                    && let ContextInput::Layers(dicts) = &input_kind
+                    && let Some(inputs) = self.caches.string_inputs.get_or_init(|| {
+                        crate::render::live::StringInputs::collect(&self.nodes, &self.template)
+                    })
+                    && !TEMPLATE_RENDERED
+                        .import(py, "django.test.signals", "template_rendered")?
+                        .getattr(intern!(py, "receivers"))?
+                        .is_truthy()?
+                    && let Some(bindings) = inputs.bind(dicts)?
+                {
+                    input.setattr("template_name", self.template_name.as_deref())?;
+                    let mut native =
+                        Context::new(bindings, None, input.getattr("autoescape")?.extract()?);
+                    native.format_values = true;
+                    return self._render(py, &mut native);
+                }
+                drop(input_kind);
                 let scope = py
                     .import("django_rusty_templates.compiler")?
                     .getattr("begin_render")?
@@ -3253,7 +3286,7 @@ pub mod django_rusty_templates {
                                 base_context.extend(dict?.extract::<HashMap<String, Py<PyAny>>>()?);
                             }
                         }
-                    } else if let Some(dict) = plain_input {
+                    } else if let ContextInput::Plain(dict) = input_kind {
                         // Read the caller's dict lazily, as for a dict input.
                         source = Some(dict);
                     } else {

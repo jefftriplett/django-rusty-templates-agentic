@@ -209,14 +209,19 @@ full Django Context construction during native loop value formatting.
 measures read-only, mutating, retaining and failing captured callables with small
 and large contexts, using flat and scoped templates through `from_string` and
 filesystem loaders. Plain string/integer controls include sparse and dense flat
-templates so avoiding imports cannot hide a slower native variable path. A plain `Context(dict)` reads the caller's dictionary lazily. For unbound
-contexts with extra layers or changed built-ins, Rust reads the live stack
-so callbacks can update values during rendering. Request contexts and
-subclasses that override `flatten()` retain their synchronization paths.
+templates so avoiding imports cannot hide a slower native variable path.
+A plain `Context(dict)` reads the caller's dictionary lazily. For unbound
+contexts with extra layers and up to 64 keys total, including built-ins,
+Rust can bind just the referenced values for direct string substitutions
+and simple loops over lists or tuples of strings. It checks the values on
+each render and keeps the live stack for callbacks, custom mappings, larger
+contexts and template signal listeners. Request contexts and subclasses
+that override `flatten()` retain their synchronization paths.
 Use `--baseline` locally to compare these cases with a 15% regression gate.
 
 `uv run python scripts/benchmark_render_output.py --json-output output.json`
-also tracks block and `with` scopes with small and large caller contexts.
+also tracks block and `with` scopes, dense substitutions and loops with small
+and large caller contexts built using `Context.push()`.
 Each case runs in fresh processes with matching Django controls; use
 `--baseline` to check a later revision locally against a 15% regression gate.
 

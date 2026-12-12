@@ -133,3 +133,79 @@ def test_callables_inside_native_scopes_still_see_them():
         return engine_class().from_string(source).render(context)
 
     assert render(Engine) == render(DjangoEngine) == "innerabcaller"
+
+
+@pytest.mark.parametrize("autoescape", [True, False])
+@pytest.mark.parametrize("items", [["<a>", "b"], ("x", "y"), []])
+def test_small_layered_string_loop_uses_native_scopes(monkeypatch, autoescape, items):
+    from django_rusty_templates import compiler
+
+    source = (
+        "{{ name }}:{% for name in items reversed %}{{ name }}{{ end }}"
+        "{% empty %}{{ name }}{% endfor %}:{{ name }}"
+    )
+    context = Context({"name": "base", "items": items}, autoescape=autoescape)
+    context.push(name="<outer>", end="&")
+    expected = DjangoEngine().from_string(source).render(context)
+
+    def unexpected(*args):
+        raise AssertionError("A string-only render should not bind the Python stack")
+
+    monkeypatch.setattr(compiler, "begin_render", unexpected)
+    template = Engine().from_string(source)
+    assert template.render(context) == expected
+    assert context["name"] == "<outer>"
+    assert context.template is None
+    context["name"] = "changed"
+    assert template.render(context).startswith("changed:")
+
+
+def test_layered_binding_checks_each_render_and_each_loop_item():
+    context = Context({"label": "one", "items": ["a", "b"]})
+    context.push(extra="x")
+    template = Engine().from_string(
+        "{% for item in items %}{{ item }}{{ label }}{% endfor %}"
+    )
+    assert template.render(context) == "aonebone"
+
+    def change():
+        assert context["forloop"]["counter"] == 2
+        context["label"] = "two"
+        return "b"
+
+    context["items"][1] = change
+    assert template.render(context) == "aonebtwo"
+    assert context["label"] == "one"
+
+
+def test_custom_mapping_lookup_is_not_probed_before_render():
+    reads = []
+
+    class Mapping(dict):
+        def __getitem__(self, key):
+            reads.append(key)
+            return super().__getitem__(key)
+
+    context = Context(Mapping(name="value"))
+    context.push(extra="x")
+    assert Engine().from_string("{{ name }}").render(context) == "value"
+    assert reads == ["name"]
+
+
+def test_signal_can_change_layered_inputs_after_warm_render():
+    from django.test.signals import template_rendered
+
+    context = Context({"name": "before"})
+    context.push(extra="x")
+    template = Engine().from_string("{{ name }}{{ name }}")
+    assert template.render(context) == "beforebefore"
+
+    def receiver(**kwargs):
+        assert kwargs["context"] is context
+        context["name"] = "after"
+
+    template_rendered.connect(receiver)
+    try:
+        assert template.render(context) == "afterafter"
+    finally:
+        template_rendered.disconnect(receiver)
