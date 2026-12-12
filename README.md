@@ -124,12 +124,13 @@ Custom filters run in Python and are called as Django calls them: `is_safe`, `ne
 
 * `title` handles contextual Greek sigma, sharp s, Latin titlecase digraphs and Latin and Armenian ligatures in Rust. Greek iota subscript mappings and some other Unicode case mappings still use Django.
 * `urlize` and `urlizetrunc`: bare Unicode domains, Unicode email addresses, hosts requiring Unicode normalization, and links with `[` or `]` still use Django. Rust handles common multilingual HTTP(S) and `www.` links.
-* `truncatechars_html` and `truncatewords_html`: HTML with comments, `<script>`-like elements, a bare `<`, or `<` and `>` inside an attribute value; numeric references to control characters; and text ending in an unfinished `&` reference.
+* `truncatechars_html` and `truncatewords_html` use Django for comments, `<script>`-like elements, a bare `<`, a `<` inside an attribute value, numeric references to control characters and unfinished `&` references. A quoted `>` in an attribute is handled in Rust.
 * `striptags`: HTML with comments, `<script>`-like elements, loosely formed tags, or a reference without its `;`.
 * `json_script`: `timedelta`s, aware `time`s, subclasses of the JSON types and keys that aren't strings or ints.
 * `stringformat`: flags and conversions beyond `s d i x X o f F e E`, and values other than numbers, strings, `Decimal`s and objects printed with `%s`.
 * `floatformat`: values that aren't plain numbers or decimal strings, and precisions above 200.
-* `dictsort` and `dictsortreversed`: private paths, numeric strings, and numeric keys outside the native signed 64-bit integer path. `unordered_list`: nested generators and list subclasses.
+* `dictsort` and `dictsortreversed` use Django for private paths, numeric strings and index arguments outside the signed 64-bit range. Rust sorts arbitrary-size integer keys. Python handles comparisons involving NaN, custom objects or floats mixed with integers outside ±2⁵³.
+* `unordered_list` uses Django for nested generators and list subclasses.
 * `date`, `time` and the date formatter: values that aren't `date`, `time` or `datetime` objects (an empty string and `None` are native), and time zones other than `datetime.timezone` and `ZoneInfo`.
 * Printing values (`{{ value }}`): non-finite or very long `Decimal`s, exponent values beyond Django's 200-digit fixed-point limit, and subclasses of `int`, `float`, `Decimal`, `date`, `time` and `datetime`.
 * `localize` and `unlocalize`: the same numbers, `str` subclasses, and `unlocalize` of dates.
