@@ -276,6 +276,8 @@ print(report["dispatch"]["filter"])  # 2 filter evaluations
 print(report["filter"]["title"])     # 1 call to Django's title filter
 ```
 
+Run `uv run python scripts/profile_filter_handoffs.py` with a release build to compare warm renders of 100 values against Django. It checks output first, captures handoffs in a separate render and prints JSON with median timings in microseconds. The workloads include multilingual text, malformed HTML, sequence and numeric filters, and localized numbers and dates. Use `--number 1 --repeat 1` for a quick parity check.
+
 Run `uv run python scripts/profile_admin_render.py` to profile the admin index, user list and change form with 50 synthetic users in an in-memory database. It reports Python helper calls, handoffs and database queries during template rendering. Django still handles permissions, ORM access, URL resolution and preserving query parameters.
 
 Only observed counters appear. Each scope counts nested work on its own
