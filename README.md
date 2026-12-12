@@ -104,21 +104,21 @@ TEMPLATES = [
 * **Stock libraries.** The tags from `{% load i18n %}`, `{% load l10n %}`, `{% load tz %}`, `{% load static %}` and `{% load cache %}`, and the filters from `{% load l10n %}` (`localize`, `unlocalize`), `{% load tz %}` (`localtime`, `utc`, `timezone`), `{% load i18n %}` (`language_name`, `language_name_local`, `language_name_translated`, `language_bidi`) and all of `{% load humanize %}` (`intcomma`, `intword`, `ordinal`, `apnumber`, `naturalday`, `naturaltime`). The admin URL filters `admin_urlname` and `admin_urlquote` handle common model names and primary keys in Rust. A library that registers its own filters under these names keeps them.
 * **Admin and flatpages tags.** The admin's inclusion tags (`submit_row`, `result_list`, `pagination`, `admin_actions`, the object tools and the rest), `get_admin_log` and `get_flatpages` compile natively, so the admin's change form, change list and index pages no longer fall back to Django's parser. Their functions and queries still run in Python, with the live context.
 
-Checked against Django 5.2 and the development version with `engine.explain_template()`; see [Inspecting templates](#inspecting-templates).
+See [Inspecting templates](#inspecting-templates) for parser decisions and the [filter and tag audit](docs/filter-tag-audit.md) for runtime fallbacks measured across Django 5.2 through 6.2 development.
 
 **Not ported.** These run Django's Python code for every call:
 
 | Library | Filters and tags | Notes |
 |---|---|---|
-| `django.contrib` | The admin's simple tags and filters | Run as custom libraries. See [Django contrib apps](#django-contrib-apps). |
+| `django.contrib` | Admin simple tags and filters such as `cell_count` | The two stock admin URL filters have native paths. See [Django contrib apps](#django-contrib-apps). |
 | Your project | Custom filters and tags | See below. |
 
 Custom filters run in Python and are called as Django calls them: `is_safe`, `needs_autoescape` and `expects_localtime` are honoured, and quoted string arguments arrive as `SafeString`. `simple_tag` and `inclusion_tag` tags are called from Rust. Custom compilers normally trigger hybrid parsing. [Isolated compilers](#isolating-custom-tag-compilers) let Rust keep parsing the surrounding template.
 
-**Ported, but calls Django.** These are parsed and rendered in Rust, then call Django APIs for their results:
+**Native parsing with Django calls.** These tags use Django services or Python implementations during rendering.
 
-* `url` uses the URL resolver, `static` storage, `cache` the cache, `csrf_token` CSRF, and `translate`/`blocktranslate` translations.
-* `csp_nonce_attr` (Django 6.1+) calls Django's tag function.
+* `url` uses the URL resolver, `static` storage, `cache` the cache, and `translate`/`blocktranslate` translations.
+* `debug` calls Django’s `DebugNode.render`. `csp_nonce_attr` (Django 6.1+) calls Django’s tag function. `querystring` delegates positional mappings and unsupported request or value types to Django.
 
 **Ported, with fallbacks for unusual input.** Some built-in filters hand only that input to Django, where Python or Django behave differently between versions:
 
@@ -148,10 +148,10 @@ Every template that ships with `django.contrib` and `django.forms` compiles nati
 
 | App | Rusty support | Checked with Django's tests |
 |---|---|---|
-| `admin` | All templates native. The inclusion tags (`submit_row`, `result_list`, `pagination`, …) and `get_admin_log` are native. `add_preserved_filters`, `paginator_number`, `admin_urlname`, `admin_urlquote` and `cell_count` call Python; they run a few times per page, so porting them would save little ([#346](https://github.com/jefftriplett/django-rusty-templates-agentic/issues/346)). | `admin_views`, `admin_changelist`, `admin_inlines`, `admin_widgets`, `admin_filters`, `admin_utils` |
+| `admin` | All templates native. The inclusion tags and `get_admin_log` execute Python functions or nodes. `add_preserved_filters`, `paginator_number`, `admin_list_filter` and `cell_count` also call Python. Rust handles common `admin_urlname` and `admin_urlquote` calls ([#492](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/492)). | `admin_views`, `admin_changelist`, `admin_inlines`, `admin_widgets`, `admin_filters`, `admin_utils` |
 | `admindocs` | All templates native. | `admin_docs` |
 | `auth` | All templates native. | `auth_tests` |
-| `flatpages` | `get_flatpages` native; its query runs in Python. | `flatpages_tests` |
+| `flatpages` | Rust recognizes `get_flatpages` and calls Django’s compiler and node. | `flatpages_tests` |
 | `humanize` | All six filters native. | `humanize_tests` |
 | `sitemaps` | All templates native. | `sitemaps_tests` |
 | `syndication` | Feed title and description templates render with Rusty. | `syndication_tests` |
