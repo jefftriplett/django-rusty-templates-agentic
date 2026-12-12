@@ -322,7 +322,8 @@ def test_compiler_error_is_raised_without_a_second_call(calls, debug):
     with pytest.raises(TemplateSyntaxError) as info:
         rusty.get_template("page.html")
     assert calls == ["broken"]
-    assert str(info.value) == str(expected.value) == "broken tag"
+    assert str(info.value) == str(expected.value)
+    assert getattr(info.value, "raw_error_message", str(info.value)) == "broken tag"
     if debug:
         assert info.value.template_debug == expected.value.template_debug
 
@@ -338,7 +339,11 @@ def test_compiler_error_after_a_tripwire_comes_from_djangos_parser(calls):
     # Once in isolation, then by Django's parser, which compiles a failing
     # template twice with or without the option.
     assert calls == ["lost", "lost", "lost"]
-    assert str(info.value) == str(expected.value) == "needs a block, has 2"
+    assert str(info.value) == str(expected.value)
+    assert (
+        getattr(info.value, "raw_error_message", str(info.value))
+        == "needs a block, has 2"
+    )
 
 
 def test_named_compilers_are_not_watched(calls, monkeypatch):

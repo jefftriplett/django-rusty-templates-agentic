@@ -42,7 +42,7 @@ from django.template.library import InclusionNode, SimpleNode
 
 from . import _django_get_template
 from .django_rusty_templates import Template as NativeTemplate
-from .diagnostics import allows_multiline_tags, make_lexer
+from .diagnostics import allows_multiline_tags, annotate_syntax_error, make_lexer
 from .inheritance import NativeExtendsNode
 
 
@@ -622,6 +622,7 @@ class InteropTemplate(Template):
             error.add_note(diagnostic)
         if self.engine.debug and hasattr(error, "token"):
             error.template_debug = self.get_exception_info(error, error.token)
+        annotate_syntax_error(error, self.origin)
         raise error
 
     def bind_origin(self, origin):
