@@ -695,33 +695,27 @@ impl Render for Tag {
                 }
                 result
             }
-            Self::With { assignments, nodes } => {
+            Self::With {
+                assignments,
+                nodes,
+                callback_free,
+            } => {
                 let values = assignments
                     .iter()
                     .map(|(name, value)| {
                         value
                             .resolve(py, template, context, ResolveFailures::Raise)
-                            .map(|value| (name, value.unwrap_or_else(|| "".as_content()).to_py(py)))
+                            .map(|value| {
+                                (
+                                    name.as_str(),
+                                    value.unwrap_or_else(|| "".as_content()).to_py(py),
+                                )
+                            })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                let pushed = match &context.formatting_context {
-                    Some(live) => super::live::push(live.bind(py)).map(|()| true)?,
-                    None => false,
-                };
-                // Django's `with context.push(**values)`: the names, and
-                // anything the body assigns, last until the scope closes.
-                let values = values
-                    .into_iter()
-                    .map(|(name, value)| (name.as_str(), value));
-                let rendered = context
-                    .push_bindings(py, values)
-                    .map_err(Into::into)
-                    .and_then(|()| nodes.render_into(py, template, context, output));
-                context.pop_variables();
-                if pushed && let Some(live) = &context.formatting_context {
-                    super::live::pop(live.bind(py))?;
-                }
-                rendered
+                render_with_bindings(py, context, *callback_free, values, |context| {
+                    nodes.render_into(py, template, context, output)
+                })
             }
             Self::Block { name, nodes } => {
                 if let Some(blocks) = &context.python_blocks {
@@ -1522,50 +1516,65 @@ impl Include {
     }
 }
 
+/// Resolve all assignments before entering this scope. An unobservable
+/// Django context can keep both the bindings and body assignments in Rust.
+fn render_with_bindings<'py, T>(
+    py: Python<'py>,
+    context: &mut Context,
+    callback_free: bool,
+    mut values: Vec<(&str, Bound<'py, PyAny>)>,
+    mut body: impl FnMut(&mut Context) -> Result<T, PyRenderError>,
+) -> Result<T, PyRenderError> {
+    let mut render = |context: &mut Context| {
+        if let Some(live) = &context.formatting_context {
+            super::live::push(live.bind(py))?;
+        }
+        let rendered = context
+            .push_bindings(py, std::mem::take(&mut values))
+            .map_err(Into::into)
+            .and_then(|()| body(context));
+        context.pop_variables();
+        if let Some(live) = &context.formatting_context {
+            super::live::pop(live.bind(py))?;
+        }
+        rendered
+    };
+    if callback_free
+        && context.formatting_context.is_some()
+        && let Some(result) = context.shadowed(py, &mut render)?
+    {
+        return result;
+    }
+    render(context)
+}
+
 impl Include {
     fn with_include_context<T>(
         &self,
         py: Python<'_>,
         template: TemplateString<'_>,
         context: &mut Context,
-        render: impl FnOnce(&mut Context) -> Result<T, PyRenderError>,
+        include: &IncludeTemplate<'_>,
+        mut render: impl FnMut(&mut Context) -> Result<T, PyRenderError>,
     ) -> Result<T, PyRenderError> {
         match self.only {
             false => {
-                let mut names = Vec::new();
-                let mut values = Vec::new();
+                let mut values = Vec::with_capacity(self.kwargs.len());
                 for (at, element) in &self.kwargs {
-                    let key = template.content(*at);
-                    names.push(key);
-
-                    match element.resolve(
-                        py,
-                        template,
-                        context,
-                        ResolveFailures::IgnoreVariableDoesNotExist,
-                    )? {
-                        Some(value) => values.push(value.to_py(py)),
-                        None => values.push(PyString::new(py, "").into_any()),
-                    }
+                    let value = element
+                        .resolve(
+                            py,
+                            template,
+                            context,
+                            ResolveFailures::IgnoreVariableDoesNotExist,
+                        )?
+                        .unwrap_or_else(|| "".as_content())
+                        .to_py(py);
+                    values.push((template.content(*at), value));
                 }
-                let scope = if let Some(live) = &context.formatting_context {
-                    Some(live.bind(py).call_method0("push")?)
-                } else {
-                    None
-                };
-                context.push_scope(&names);
-                for (key, value) in names.iter().zip(values) {
-                    if let Some(live) = &context.formatting_context {
-                        live.bind(py).set_item(key, &value)?;
-                    }
-                    context.append(key.to_string(), value);
-                }
-                let rendered = render(context);
-                context.pop_variables();
-                if let Some(scope) = scope {
-                    scope.call_method1("__exit__", (py.None(), py.None(), py.None()))?;
-                }
-                rendered
+                let callback_free = context.formatting_context.is_some()
+                    && matches!(include, IncludeTemplate::Template(child) if child.can_shadow_include(py)?);
+                render_with_bindings(py, context, callback_free, values, render)
             }
             true => {
                 // Django's `Context.new()` starts from the built-in names.
@@ -1622,7 +1631,7 @@ impl Render for Include {
     ) -> RenderResult<'t> {
         let template_name = self.resolve_template_name(py, template, context)?;
         let include = self.get_template(template_name, py, template, context)?;
-        self.with_include_context(py, template, context, |context| {
+        self.with_include_context(py, template, context, &include, |context| {
             include
                 .render(py, context, self.template_at(), template)
                 .map(|content| Cow::Owned(content.into_owned()))
@@ -1638,7 +1647,7 @@ impl Render for Include {
     ) -> super::RenderIntoResult {
         let template_name = self.resolve_template_name(py, template, context)?;
         let include = self.get_template(template_name, py, template, context)?;
-        self.with_include_context(py, template, context, |context| {
+        self.with_include_context(py, template, context, &include, |context| {
             include.render_into(py, context, self.template_at(), template, output)
         })
     }

@@ -232,7 +232,11 @@ impl Parser<'_, '_> {
             "with".into(),
             at,
         )?;
-        Ok(TokenTree::tag(Tag::With { assignments, nodes }))
+        Ok(TokenTree::tag(Tag::With {
+            callback_free: callback_free(&nodes),
+            assignments,
+            nodes,
+        }))
     }
 
     pub(in crate::parse) fn parse_filter_block(
@@ -503,7 +507,7 @@ impl Parser<'_, '_> {
 /// Variables, filters and these built-in tags read the context only through
 /// native lookups, and only scope it with push/pop pairs that end inside
 /// them. Python can't observe their scopes, so they need no live layers.
-fn callback_free(nodes: &[TokenTree]) -> bool {
+pub fn callback_free(nodes: &[TokenTree]) -> bool {
     nodes.iter().all(|node| match node {
         TokenTree::Text(_)
         | TokenTree::LiteralText(_)
@@ -518,8 +522,8 @@ fn callback_free(nodes: &[TokenTree]) -> bool {
                 callback_free(truthy) && falsey.as_deref().is_none_or(callback_free)
             }
             Tag::For(for_tag) => for_tag.callback_free,
-            Tag::With { nodes, .. }
-            | Tag::Autoescape { nodes, .. }
+            Tag::With { callback_free, .. } => *callback_free,
+            Tag::Autoescape { nodes, .. }
             | Tag::FilterBlock { nodes, .. }
             | Tag::Spaceless(nodes)
             | Tag::Verbatim(nodes) => callback_free(nodes),

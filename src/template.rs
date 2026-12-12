@@ -2488,6 +2488,17 @@ pub mod django_rusty_templates {
             }
         }
 
+        /// An include can use native bindings only if neither its body
+        /// nor a template signal can observe the Django context.
+        pub(crate) fn can_shadow_include(&self, py: Python<'_>) -> PyResult<bool> {
+            Ok(self.is_native()
+                && crate::parse::callback_free(&self.nodes)
+                && !TEMPLATE_RENDERED
+                    .import(py, "django.test.signals", "template_rendered")?
+                    .getattr(intern!(py, "receivers"))?
+                    .is_truthy()?)
+        }
+
         pub(crate) fn is_native(&self) -> bool {
             self.python_renderer.is_none()
         }

@@ -611,7 +611,9 @@ impl Trace for Tag {
             Self::Regroup(value) => value.trace(visit)?,
             Self::For(value) => value.trace(visit)?,
             Self::Include(value) => value.trace(visit)?,
-            Self::With { assignments, nodes } => {
+            Self::With {
+                assignments, nodes, ..
+            } => {
                 assignments.trace(visit)?;
                 nodes.trace(visit)?;
             }
