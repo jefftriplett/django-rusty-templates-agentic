@@ -6,6 +6,7 @@ import os
 import runpy
 import sys
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 
 checkout = Path(sys.argv.pop(1)).resolve()
@@ -17,7 +18,7 @@ from scripts.django_test_adapter import install
 
 install()
 
-from django_rusty_templates import interop  # noqa: E402
+from django_rusty_templates import capture_fallbacks, interop  # noqa: E402
 
 results = {
     "django_version": django.get_version(),
@@ -114,4 +115,8 @@ def record_subtest(self, test, subtest, err):
 
 
 unittest.TextTestResult.addSubTest = record_subtest
-runpy.run_path(str(checkout / "tests" / "runtests.py"), run_name="__main__")
+capture = os.environ.get("RUSTY_CAPTURE_FALLBACKS") == "1"
+with capture_fallbacks() if capture else nullcontext() as report:
+    if capture:
+        results["runtime_handoffs"] = report
+    runpy.run_path(str(checkout / "tests" / "runtests.py"), run_name="__main__")

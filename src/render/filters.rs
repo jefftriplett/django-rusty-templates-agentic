@@ -110,6 +110,7 @@ impl ResolveFilter for FilterType {
         template: TemplateString<'t>,
         context: &mut Context,
     ) -> ResolveResult<'t, 'py> {
+        crate::fallbacks::record("dispatch", "filter");
         match self {
             Self::Add(filter) => filter.resolve(variable, py, template, context),
             Self::AddSlashes(filter) => filter.resolve(variable, py, template, context),

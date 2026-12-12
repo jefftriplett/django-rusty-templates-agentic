@@ -474,6 +474,7 @@ impl<'py> Parser<'_, 'py> {
         // A compiler nobody opted in is watched: when it does something the
         // isolated parser can't reproduce, the node comes back as None.
         let auto = !self.named_isolated(compiler);
+        crate::fallbacks::record("parser", "isolated_compiler");
         let (node, end): (Py<PyAny>, usize) = parser
             .call_method1("compile", (at.0, compiler, auto))?
             .extract()?;

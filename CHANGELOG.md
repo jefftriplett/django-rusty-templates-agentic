@@ -6,6 +6,8 @@ In a template with a custom node, loops that use `cycle`, `now`, `firstof`, `url
 
 The new `"isolated_tags": "auto"` engine option, off by default, tries every custom tag compiler as isolated and goes back to Django's parser when a compiler needs it. With it on, compiling the benchmark's mixed template takes 39 µs instead of 60 µs, against Django's 49 µs. ([#478](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/478))
 
+Use `capture_fallbacks()` to count calls from Rust to Python during compilation and rendering. Template file decoding and live context updates now follow Django more closely, and Rust handles integer keys in `dictsort` and `dictsortreversed` plus more Unicode characters in `title`. ([#490](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/490))
+
 ## 2026.12.1
 
 A loaded library that registers a built-in tag name such as `now` or `url` now replaces the built-in, `{% lorem ... random %}` follows `random.seed()`, and `wordcount` splits on U+001C to U+001F, all as in Django. ([#463](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/463))

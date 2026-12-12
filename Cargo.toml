@@ -80,7 +80,6 @@ crate-type = ["cdylib", "rlib"]
 dtl-core = { path = "dtl-core" }
 dtl-lexer = { path = "dtl-lexer" }
 either = "1.15.0"
-encoding_rs = "0.8.35"
 html-escape = "0.2.13"
 miette.workspace = true
 num-bigint.workspace = true

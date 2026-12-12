@@ -311,6 +311,7 @@ impl DateCache {
                 DATEFORMAT_TIME_FORMAT.import(py, "django.utils.dateformat", "time_format")?
             }
         };
+        crate::fallbacks::record("helper", "dateformat");
         match django_format.call1((value, format)) {
             Ok(formatted) => Ok(Some(Formatted::Django(formatted))),
             Err(error)
@@ -1121,6 +1122,13 @@ pub fn format_localtime<'t, 'py>(
             Formatted::Django(formatted) => Content::Py(formatted),
         });
     }
+    crate::fallbacks::record(
+        "filter",
+        match formatter {
+            Formatter::Date => "date",
+            Formatter::Time => "time",
+        },
+    );
     let formatted = match format {
         Some(format) => django_filter.call1((value, format.to_py(py)))?,
         None => django_filter.call1((value,))?,

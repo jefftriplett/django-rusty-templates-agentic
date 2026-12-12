@@ -635,6 +635,7 @@ impl Context {
         kwargs.set_item("autoescape", self.autoescape)?;
         kwargs.set_item("use_l10n", self.use_l10n)?;
         kwargs.set_item("use_tz", self.use_tz)?;
+        crate::fallbacks::record("context", "export");
         let mut cached_base = self.django_context_base.borrow_mut();
         let base = if let Some(base) = cached_base.as_ref() {
             base
@@ -2426,6 +2427,7 @@ impl<'t, 'py> Content<'t, 'py> {
                             content.str()?.into_any()
                         }
                     } else {
+                        crate::fallbacks::record("format", "render_value_in_context");
                         RENDER_VALUE
                             .import(py, "django.template.base", "render_value_in_context")?
                             .call1((content, context.value_formatting_context(py)?))?
@@ -2538,6 +2540,7 @@ impl<'t, 'py> Content<'t, 'py> {
                 }
                 if is_localizable(&content)? {
                     let py = content.py();
+                    crate::fallbacks::record("format", "render_value_in_context");
                     let rendered = RENDER_VALUE
                         .import(py, "django.template.base", "render_value_in_context")?
                         .call1((content, context.value_formatting_context(py)?))?;

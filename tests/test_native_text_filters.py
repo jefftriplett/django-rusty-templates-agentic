@@ -4,8 +4,9 @@ as Django, including the ones still left to Django's Python code."""
 
 import pytest
 from django.template import Context, Engine as DjangoEngine
+from django.utils.safestring import mark_safe
 
-from django_rusty_templates import Engine
+from django_rusty_templates import Engine, capture_fallbacks
 
 TITLES = [
     "josé garcía-lópez",
@@ -21,13 +22,12 @@ TITLES = [
     "中文 mixed 文字",
     "emoji 🙂 text",
     "ǌ and ʼn",
-    # Left to Python: a titlecase that isn't the uppercase, a final sigma,
-    # and cased letters past Armenian.
     "straße ßeta",
     "ǆungla ǅ ǲ",
+    "և",
+    # Left to Python for contextual casing and Unicode version differences.
     "ὈΔΥΣΣΕΎΣ ΣΟΦΟΣ",
     "ﬁre ﬂy",
-    "և",
     "ᾳδης",
     "ა ბ ǆ",
     "𐐨𐐩 deseret",
@@ -99,3 +99,23 @@ def test_striptags_keeps_complete_references():
 def test_truncation_counts_a_reference_as_one_character():
     _, actual = render_both("{{ s|truncatechars_html:7 }}", "<p>a &amp; b c d e</p>")
     assert actual == "<p>a &amp; b …</p>"
+
+
+@pytest.mark.parametrize("safe", [False, True])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "straße ßeta 1ß a'ß",
+        "ǆungla ǅ ǲ Ǆǅǆ Ǉǈǉ Ǌǋǌ Ǳǲǳ",
+        "և ևԱ Աև",
+    ],
+)
+def test_special_titlecase_stays_native(safe, text):
+    value = f"<{text}>"
+    data = {"s": mark_safe(value) if safe else value}
+    source = "{{ s|title }}"
+    expected = DjangoEngine().from_string(source).render(Context(data))
+    with capture_fallbacks() as report:
+        assert Engine().from_string(source).render(Context(data)) == expected
+    assert report["dispatch"] == {"filter": 1}
+    assert "filter" not in report

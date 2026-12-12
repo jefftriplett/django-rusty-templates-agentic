@@ -553,6 +553,7 @@ impl ResolveFilter for RandomFilter {
         if let Some(Content::Py(value)) = &variable
             && !value.is_instance_of::<PyString>()
         {
+            crate::fallbacks::record("helper", "random.choice");
             let choice = RANDOM_CHOICE
                 .import(py, "random", "choice")?
                 .call1((value,));
@@ -779,6 +780,7 @@ fn dictsort_order(
     let kwargs = PyDict::new(py);
     kwargs.set_item("key", keys.getattr("__getitem__")?)?;
     kwargs.set_item("reverse", reverse)?;
+    crate::fallbacks::record("helper", "sorted");
     let sorted = py.import("builtins")?.getattr("sorted")?.call(
         (PyRange::new(py, 0, isize::try_from(keys.len())?)?,),
         Some(&kwargs),
@@ -790,19 +792,37 @@ fn dictsort_order(
     }
 }
 
-/// Django's `dictsort` and `dictsortreversed` for exact lists and tuples
-/// with a key path. Returns `None` to leave the call to Django.
+/// Sort by a dotted path or an integer item key. Choose the resolver
+/// before consuming the iterable so fallback never reads a generator twice.
 fn dictsort<'t, 'py>(
     variable: Option<&Content<'t, 'py>>,
     argument: Option<&Content<'t, 'py>>,
     reverse: bool,
     py: Python<'py>,
 ) -> PyResult<Option<Content<'t, 'py>>> {
+    enum Resolver<'a, 'py> {
+        Item(Bound<'py, PyAny>),
+        Path(Vec<&'a str>),
+    }
     let Some(Content::Py(value)) = variable else {
         return Ok(None);
     };
-    let Some(path) = argument.and_then(format_spec_text).and_then(dictsort_path) else {
+    // Numeric strings stay strings in Django's itemgetter. Only optimize
+    // exact integers that fit i64, leaving float conversion errors to Django.
+    let Some(argument) = argument else {
         return Ok(None);
+    };
+    let resolver = match argument {
+        Content::Int(n) if n.to_i64().is_some() => Resolver::Item(argument.to_py(py)),
+        Content::Py(n) if n.is_exact_instance_of::<PyInt>() && n.extract::<i64>().is_ok() => {
+            Resolver::Item(n.clone())
+        }
+        _ => {
+            let Some(path) = format_spec_text(argument).and_then(dictsort_path) else {
+                return Ok(None);
+            };
+            Resolver::Path(path)
+        }
     };
     let failed = || Some(Content::String(ContentString::String(Cow::Borrowed(""))));
     // `sorted()` makes a list of any iterable first. Django returns "" for
@@ -815,10 +835,18 @@ fn dictsort<'t, 'py>(
     };
     let mut keys = Vec::with_capacity(items.len());
     for item in &items {
-        match dictsort_key(item, &path)? {
-            Some(key) => keys.push(key),
-            None => return Ok(failed()),
-        }
+        let key = match &resolver {
+            Resolver::Item(index) => match item.get_item(index) {
+                Ok(key) => key,
+                Err(error) if dictsort_failure(&error, py) => return Ok(failed()),
+                Err(error) => return Err(error),
+            },
+            Resolver::Path(path) => match dictsort_key(item, path)? {
+                Some(key) => key,
+                None => return Ok(failed()),
+            },
+        };
+        keys.push(key);
     }
     let Some(order) = dictsort_order(&keys, reverse, py)? else {
         return Ok(failed());

@@ -113,7 +113,7 @@ Checked against Django 5.2 and the development version with `engine.explain_temp
 | `django.contrib` | The admin's simple tags and filters | Run as custom libraries. See [Django contrib apps](#django-contrib-apps). |
 | Your project | Custom filters and tags | See below. |
 
-Custom filters run in Python and are called as Django calls them: `is_safe`, `needs_autoescape` and `expects_localtime` are honoured, and quoted string arguments arrive as `SafeString`. `simple_tag` and `inclusion_tag` tags are called from Rust. Tags with their own compile function use Django's parser for that tag, and the rest of the template stays native.
+Custom filters run in Python and are called as Django calls them: `is_safe`, `needs_autoescape` and `expects_localtime` are honoured, and quoted string arguments arrive as `SafeString`. `simple_tag` and `inclusion_tag` tags are called from Rust. Custom compilers normally trigger hybrid parsing. [Isolated compilers](#isolating-custom-tag-compilers) let Rust keep parsing the surrounding template.
 
 **Ported, but calls Django.** These are parsed and rendered in Rust, then call Django APIs for their results:
 
@@ -122,13 +122,14 @@ Custom filters run in Python and are called as Django calls them: `is_safe`, `ne
 
 **Ported, with fallbacks for unusual input.** Some built-in filters hand only that input to Django, where Python or Django behave differently between versions:
 
+* `title` delegates contextual capital sigma and some Unicode case mappings to Django. Rust handles sharp s, Latin titlecase digraphs and the Armenian ligature և.
 * `urlize` and `urlizetrunc`: non-ASCII words, links with `[` or `]`, and links whose HTML entities decode to non-ASCII text.
 * `truncatechars_html` and `truncatewords_html`: HTML with comments, `<script>`-like elements, a bare `<`, or `<` and `>` inside an attribute value; numeric references to control characters; and text ending in an unfinished `&` reference.
 * `striptags`: HTML with comments, `<script>`-like elements, loosely formed tags, or a reference without its `;`.
 * `json_script`: `timedelta`s, aware `time`s, subclasses of the JSON types and keys that aren't strings or ints.
 * `stringformat`: flags and conversions beyond `s d i x X o f F e E`, and values other than numbers, strings, `Decimal`s and objects printed with `%s`.
 * `floatformat`: values that aren't plain numbers or decimal strings, and precisions above 200.
-* `dictsort` and `dictsortreversed`: keys that start with `_` or are numbers. `unordered_list`: nested generators and list subclasses.
+* `dictsort` and `dictsortreversed`: private paths, numeric strings, and numeric keys outside the native signed 64-bit integer path. `unordered_list`: nested generators and list subclasses.
 * `date`, `time` and the date formatter: values that aren't `date`, `time` or `datetime` objects (an empty string and `None` are native), and time zones other than `datetime.timezone` and `ZoneInfo`.
 * Printing values (`{{ value }}`): `Decimal`s written with an exponent or that aren't finite, floats with an exponent, subclasses of `int`, `float`, `Decimal`, `date`, `time` and `datetime`, and dates inside a `{% localize %}` block.
 * `localize` and `unlocalize`: the same numbers, `str` subclasses, and `unlocalize` of dates.
@@ -208,12 +209,10 @@ full Django Context construction during native loop value formatting.
 measures read-only, mutating, retaining and failing captured callables with small
 and large contexts, using flat and scoped templates through `from_string` and
 filesystem loaders. Plain string/integer controls include sparse and dense flat
-templates so avoiding imports cannot hide a slower native variable path. Flat templates with variables or filters can read an exact
-Django `Context` directly when a context dictionary has at least 64 bindings and at least eight bindings
-per rendering node;
-this avoids importing unrelated bindings and making callable snapshots. Retained
-dictionaries are the caller's live dictionaries, as in Django. Scoped templates,
-context subclasses and request contexts keep their existing synchronization path.
+templates so avoiding imports cannot hide a slower native variable path. A plain `Context(dict)` reads the caller's dictionary lazily. For unbound
+contexts with extra layers or changed built-ins, Rust reads the live stack
+so callbacks can update values during rendering. Request contexts and
+subclasses that override `flatten()` retain their synchronization paths.
 Use `--baseline` locally to compare these cases with a 15% regression gate.
 
 `uv run python scripts/benchmark_render_output.py --json-output output.json`
@@ -251,6 +250,51 @@ inspection and direct indexing. `template.nodelist.rendering_nodes` contains the
 compiled runtime regions. Inspecting Python nodes does not mean their render
 methods execute; the component regression tests disable those methods to verify
 Rust dispatch. Region source spans preserve UTF-8 offsets without rewriting tags.
+
+### Measuring Python fallbacks
+
+Use `capture_fallbacks()` around the synchronous work you want to measure.
+Include compilation to count parser handoffs, or compile before the scope
+to measure warm rendering. The report is populated when the scope exits,
+including on exceptions.
+
+```python
+from django_rusty_templates import Engine, capture_fallbacks
+
+template = Engine().from_string("{{ name|title }}")
+with capture_fallbacks() as report:
+    template.render({"name": "alice"})
+    template.render({"name": "Σ"})
+
+print(report["dispatch"]["filter"])  # 2 filter evaluations
+print(report["filter"]["title"])     # 1 call to Django's title filter
+```
+
+Only observed counters appear. Each scope counts nested work on its own
+thread, including renders from other engines. Keep the scope on one thread
+and avoid spanning an `await`. Reports contain operation names and counts.
+They omit template source, context values and filenames.
+
+| Category | What it counts |
+|---|---|
+| `dispatch` | Filter evaluations through Rust's filter dispatcher, including callbacks and fallbacks |
+| `parser` | Attempts to compile a full template with Django or invoke an isolated compiler. A failed isolation attempt can trigger both |
+| `filter`, `tag` | Calls to Django filter implementations and the `querystring` tag fallback |
+| `helper` | Selected smaller calls such as `urlizer.word`, `Truncator.chars`, `dateformat`, `sorted`, `random.choice` and `pprint.pformat` |
+| `callback` | External filters, simple and inclusion tags, and Python nodes called by Rust |
+| `service` | URL reversal, static URL, cache lookup and translation operations |
+| `format` | Calls to Django's `render_value_in_context` from variable and `firstof` rendering |
+| `context` | Context exports, the subset exported for test signals (`signal_export`), and input flattening at render entry |
+
+These counters measure selected call sites. They exclude arbitrary Python
+object methods, Python calls inside Django's own nodes and some lower-level
+helpers. A filter can make multiple helper calls. Subtracting the categories
+from the dispatch total cannot establish how much time Rust spent rendering.
+
+To measure the upstream suite, add `--capture-fallbacks --json-output results.json`
+to `scripts/run_django_test_suite.py`. The `runtime_handoffs` field aggregates
+the runner's main thread. The separate `fallbacks` field still drives the
+per-test parser allowlist.
 
 ### Isolating custom tag compilers
 
