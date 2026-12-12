@@ -541,7 +541,7 @@ impl ResolveFilter for IriencodeFilter {
 
 /// The length of the simple tag at the start of `text`, which begins with
 /// `<`: a start or end tag with an ASCII name and plain attributes, with no
-/// `<` or `>` inside it. Returns `None` for anything else, such as comments,
+/// `<` inside it. Returns `None` for anything else, such as comments,
 /// raw text elements or a bare `<`, whose handling depends on the version of
 /// Python's HTML parser.
 fn simple_tag_length(text: &str) -> Option<usize> {
@@ -571,7 +571,7 @@ fn simple_tag_length(text: &str) -> Option<usize> {
         let byte = *bytes.get(index)?;
         match quote {
             Some(open) if byte == open => quote = None,
-            Some(_) if byte == b'<' || byte == b'>' => return None,
+            Some(_) if byte == b'<' => return None,
             Some(_) => {}
             None => match byte {
                 b'>' => return Some(index + 1),
@@ -1018,7 +1018,7 @@ static HTML_UNESCAPE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 /// Whether `word` might become a link in Django's `Urlizer.handle_word`.
 /// A link needs `http`, `www.`, `@` or one of the seven gTLDs after a dot,
 /// and its middle is a substring of the word. Non-ASCII words with `.`, `@`
-/// or `:` are left to Python, because `re.IGNORECASE` matches some
+/// or `:` need a closer look, because `re.IGNORECASE` matches some
 /// non-ASCII letters.
 fn may_urlize(word: &str) -> bool {
     if !word.contains(['.', '@', ':']) {

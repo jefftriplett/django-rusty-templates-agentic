@@ -19,6 +19,7 @@ TEXTS = [
     "nothing to link here",
     "<b>www.example.com</b> & co",
     "www.exämple.com and www.example.com",
+    "www.例子.com/東京?q=é&amp;x=1 www.例子.com/東京?q=é&amp;x=1",
 ]
 
 SOURCES = [

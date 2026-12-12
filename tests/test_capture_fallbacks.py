@@ -51,7 +51,7 @@ def test_native_template_can_fall_back_per_value():
 def test_filter_and_word_handoffs_are_separate():
     template = Engine().from_string("{{ x|floatformat:201 }} {{ url|urlize }}")
     with capture_fallbacks() as report:
-        output = template.render({"x": 3, "url": "https://é.example https://é.example"})
+        output = template.render({"x": 3, "url": "https://example.com/a[b]c https://example.com/a[b]c"})
     assert output.startswith("3." + "0" * 201)
     assert output.count("<a ") == 2
     assert report["filter"] == {"floatformat": 1}

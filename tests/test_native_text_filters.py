@@ -124,3 +124,36 @@ def test_special_titlecase_stays_native(safe, text):
         assert Engine().from_string(source).render(Context(data)) == expected
     assert report["dispatch"] == {"filter": 1}
     assert "filter" not in report
+
+
+@pytest.mark.parametrize("safe", [False, True])
+@pytest.mark.parametrize(
+    "expression", ["urlize", "urlizetrunc:20", "urlizetrunc:21", "urlizetrunc:22"]
+)
+@pytest.mark.parametrize(
+    "text",
+    [
+        "(https://bücher.de/東京).",
+        "https://例子.com/🙂?q=é&amp;x=1#δοκιμή",
+        "https://example.org/&#233;?q=%C3%A9",
+        "https://example.com/)é)",
+        "https://a.com/" + "é" * 2034,
+    ],
+)
+def test_native_unicode_link(safe, expression, text):
+    data = {"s": mark_safe(text) if safe else text}
+    source = "{{ s|" + expression + " }}"
+    expected = DjangoEngine().from_string(source).render(Context(data))
+    with capture_fallbacks() as report:
+        assert Engine().from_string(source).render(Context(data)) == expected
+    assert report == {"dispatch": {"filter": 1}}
+
+
+@pytest.mark.parametrize("expression", FILTERS)
+def test_native_quoted_attribute_with_greater_than(expression):
+    with capture_fallbacks() as report:
+        expected, actual = render_both(
+            "{{ s|" + expression + " }}", '<p title="a > b">one &amp; two three</p>'
+        )
+    assert actual == expected
+    assert report == {"dispatch": {"filter": 1}}
