@@ -541,7 +541,7 @@ impl ResolveFilter for IriencodeFilter {
 
 /// The length of the simple tag at the start of `text`, which begins with
 /// `<`: a start or end tag with an ASCII name and plain attributes, with no
-/// `<` or `>` inside it. Returns `None` for anything else, such as comments,
+/// `<` inside it. Returns `None` for anything else, such as comments,
 /// raw text elements or a bare `<`, whose handling depends on the version of
 /// Python's HTML parser.
 fn simple_tag_length(text: &str) -> Option<usize> {
@@ -571,7 +571,7 @@ fn simple_tag_length(text: &str) -> Option<usize> {
         let byte = *bytes.get(index)?;
         match quote {
             Some(open) if byte == open => quote = None,
-            Some(_) if byte == b'<' || byte == b'>' => return None,
+            Some(_) if byte == b'<' => return None,
             Some(_) => {}
             None => match byte {
                 b'>' => return Some(index + 1),
@@ -1018,7 +1018,7 @@ static HTML_UNESCAPE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 /// Whether `word` might become a link in Django's `Urlizer.handle_word`.
 /// A link needs `http`, `www.`, `@` or one of the seven gTLDs after a dot,
 /// and its middle is a substring of the word. Non-ASCII words with `.`, `@`
-/// or `:` are left to Python, because `re.IGNORECASE` matches some
+/// or `:` need a closer look, because `re.IGNORECASE` matches some
 /// non-ASCII letters.
 fn may_urlize(word: &str) -> bool {
     if !word.contains(['.', '@', ':']) {
@@ -1415,10 +1415,14 @@ fn title_ascii(text: &str) -> String {
 /// `title_ascii` for text in the scripts whose case rules Rust and Python
 /// share: Latin, Greek, Cyrillic and Armenian, mixed with any uncased text.
 ///
-/// Leave contextual sigma and cased letters past Armenian to Python,
-/// where the two Unicode versions may differ.
+/// Leave more recent scripts and Greek iota subscript mappings to Python.
 fn title_unicode(text: &str) -> Option<String> {
     let mut title: Vec<char> = Vec::with_capacity(text.len());
+    // Only the three sigma forms lowercase to σ or ς. Take them in order
+    // from the whole string so Rust handles Final_Sigma across case-ignorable
+    // punctuation and combining marks. Word initials still use titlecase.
+    let lowercase = std::cell::OnceCell::new();
+    let mut sigmas = None;
     let mut previous_cased = false;
     for character in text.chars() {
         if character.is_ascii() {
@@ -1442,10 +1446,26 @@ fn title_unicode(text: &str) -> Option<String> {
             _ => None,
         };
         let cased = digraph.is_some() || character.is_lowercase() || character.is_uppercase();
-        if character == 'Σ' || (cased && code >= 0x590) || (0x1F00..=0x1FFF).contains(&code) {
+        let ligature = matches!(code, 0xfb00..=0xfb06 | 0xfb13..=0xfb17);
+        // Unicode 16 added capitals for ƛ and ɤ, and Unicode 17
+        // changed ʕ from a lowercase letter to an uncased one.
+        if matches!(character, 'ƛ' | 'ɤ' | 'ʕ')
+            || (0x1f80..=0x1fff).contains(&code)
+            || (cased && code >= 0x590 && !ligature && !(0x1f00..=0x1f7f).contains(&code))
+        {
             return None;
         }
-        if !cased {
+        if matches!(character, 'Σ' | 'σ' | 'ς') {
+            let lower = sigmas
+                .get_or_insert_with(|| {
+                    lowercase
+                        .get_or_init(|| text.to_lowercase())
+                        .chars()
+                        .filter(|c| matches!(c, 'σ' | 'ς'))
+                })
+                .next()?;
+            title.push(if previous_cased { lower } else { 'Σ' });
+        } else if !cased {
             title.push(character);
         } else if previous_cased {
             title.extend(character.to_lowercase());
@@ -1455,6 +1475,11 @@ fn title_unicode(text: &str) -> Option<String> {
             match character {
                 'ß' => title.extend(['S', 's']),
                 'և' => title.extend(['Ե', 'ւ']),
+                _ if ligature => {
+                    let mut letters = character.to_uppercase();
+                    title.push(letters.next()?);
+                    title.extend(letters.flat_map(char::to_lowercase));
+                }
                 _ => title.extend(character.to_uppercase()),
             }
         }

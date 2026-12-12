@@ -44,14 +44,16 @@ def test_native_template_can_fall_back_per_value():
     assert engine.explain_template(source)["mode"] == "native"
     template = engine.from_string(source)
     with capture_fallbacks() as report:
-        assert template.render({"items": ["abc", "Σ", "Σ"]}) == "AbcΣΣ"
+        assert template.render({"items": ["abc", "ᾼ", "ᾼ"]}) == "Abcᾼᾼ"
     assert report == {"dispatch": {"filter": 3}, "filter": {"title": 2}}
 
 
 def test_filter_and_word_handoffs_are_separate():
     template = Engine().from_string("{{ x|floatformat:201 }} {{ url|urlize }}")
     with capture_fallbacks() as report:
-        output = template.render({"x": 3, "url": "https://é.example https://é.example"})
+        output = template.render(
+            {"x": 3, "url": "https://example.com/a[b]c https://example.com/a[b]c"}
+        )
     assert output.startswith("3." + "0" * 201)
     assert output.count("<a ") == 2
     assert report["filter"] == {"floatformat": 1}
@@ -94,9 +96,9 @@ def test_nested_scopes_include_child_templates_and_stop_after_errors():
     with capture_fallbacks() as outer:
         with pytest.raises(RuntimeError, match="original"):
             with capture_fallbacks() as inner:
-                assert template.render({"x": "Σ"}) == "Σ"
+                assert template.render({"x": "ᾼ"}) == "ᾼ"
                 failing.render({})
-        assert template.render({"x": "Σ"}) == "Σ"
+        assert template.render({"x": "ᾼ"}) == "ᾼ"
     assert inner["filter"] == {"title": 1}
     assert outer["filter"] == {"title": 2}
     with capture_fallbacks() as empty:
@@ -109,7 +111,7 @@ def test_thread_isolation():
 
     def worker():
         with capture_fallbacks() as report:
-            assert template.render({"x": "Σ"}) == "Σ"
+            assert template.render({"x": "ᾼ"}) == "ᾼ"
         return report
 
     with ThreadPoolExecutor(max_workers=1) as executor, capture_fallbacks() as outer:
@@ -140,7 +142,7 @@ def test_service_formatting_and_signal_exports():
     template_rendered.connect(receiver)
     try:
         with capture_fallbacks() as report:
-            assert template.render({"value": 1e21}).startswith("/assets/logo 1")
+            assert template.render({"value": 1e250}).startswith("/assets/logo 1")
     finally:
         template_rendered.disconnect(receiver)
     assert report["service"] == {"static_url": 1}

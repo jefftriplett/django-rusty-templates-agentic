@@ -15,6 +15,7 @@ use pyo3::prelude::*;
 use pyo3::sync::{MutexExt, PyOnceLock};
 use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyModule, PyString, PyTuple, PyType};
 
+use super::filters::{DecimalNumber, Sign, fixed_point};
 use super::types::Context;
 use crate::language_cache::get_language;
 
@@ -179,7 +180,12 @@ impl NumberFormat {
             Some((integer, decimals)) => (integer, Some(decimals)),
             None => (number, None),
         };
-        let mut output = String::with_capacity(number.len() + 8);
+        self.format_parts(sign, integer, decimals)
+    }
+
+    fn format_parts(&self, sign: &str, integer: &str, decimals: Option<&str>) -> String {
+        let mut output =
+            String::with_capacity(integer.len() + decimals.unwrap_or_default().len() + 8);
         output.push_str(sign);
         self.grouping
             .push_digits(integer, &self.thousand_separator, &mut output);
@@ -281,8 +287,7 @@ fn is_decimal(value: &Bound<'_, PyAny>) -> PyResult<bool> {
 }
 
 /// `localize(value, use_l10n)` for exact ints, floats, decimals and bools.
-/// `None` for other values, for floats Django formats as decimals, and for
-/// decimals it writes with an exponent or leaves unchanged when not finite.
+/// Leave subclasses, non-finite decimals and very large expansions to Django.
 pub fn localize_number(
     value: &Bound<'_, PyAny>,
     use_l10n: Option<bool>,
@@ -316,11 +321,19 @@ pub fn localize_number(
     };
     match kind {
         Number::Int if matches!(format.grouping, Grouping::Off) => Ok(Some(number)),
-        // Django formats floats with an exponent through Decimal.
-        Number::Float if number.contains('e') => Ok(None),
-        // `str()` matches Django's `"{:f}"` unless it uses an exponent or the
-        // value isn't finite. Django switches to `"{:e}"` past 200 digits,
-        // which a string of 100 characters can't reach.
+        // Django converts exponent floats with Decimal(str(value)). Reuse
+        // intcomma's bounded fixed-point conversion before grouping.
+        Number::Float | Number::Decimal if number.contains(['e', 'E']) => {
+            let Some(parts) = DecimalNumber::parse(&number).as_ref().and_then(fixed_point) else {
+                return Ok(None);
+            };
+            let sign = if parts.sign == Sign::Minus { "-" } else { "" };
+            Ok(Some(format.format_parts(
+                sign,
+                &parts.integer,
+                Some(&parts.fraction),
+            )))
+        }
         Number::Decimal
             if number.len() > 100 || number.bytes().any(|byte| byte.is_ascii_alphabetic()) =>
         {
@@ -345,16 +358,19 @@ const CACHED_DATE_FORMATS: usize = 64;
 
 /// `get_format(name)` as a native string, or `None` when Django returns
 /// something else, such as a lazy translation.
-pub fn date_format(py: Python<'_>, name: &str) -> PyResult<Option<String>> {
+pub fn date_format(py: Python<'_>, name: &str, localized: bool) -> PyResult<Option<String>> {
     let read = || -> PyResult<Option<String>> {
         let format = GET_FORMAT
             .import(py, "django.utils.formats", "get_format")?
-            .call1((name,))?;
+            .call1((name, py.None(), localized))?;
         Ok(match format.cast_exact::<PyString>() {
             Ok(format) => Some(format.to_cow()?.into_owned()),
             Err(_) => None,
         })
     };
+    if !localized {
+        return read();
+    }
     let language = get_language(py)?;
     let Ok(language) = language.cast_exact::<PyString>() else {
         return read();

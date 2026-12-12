@@ -101,7 +101,7 @@ TEMPLATES = [
 
 * **Built-in tags.** All of Django's built-in tags (`defaulttags` and `loader_tags`), including `querystring`, `partialdef` and `partial` on the Django versions that have them.
 * **Built-in filters.** All 57 of Django's built-in filters.
-* **Stock libraries.** The tags from `{% load i18n %}`, `{% load l10n %}`, `{% load tz %}`, `{% load static %}` and `{% load cache %}`, and the filters from `{% load l10n %}` (`localize`, `unlocalize`), `{% load tz %}` (`localtime`, `utc`, `timezone`), `{% load i18n %}` (`language_name`, `language_name_local`, `language_name_translated`, `language_bidi`) and all of `{% load humanize %}` (`intcomma`, `intword`, `ordinal`, `apnumber`, `naturalday`, `naturaltime`). A library that registers its own filters under these names keeps them.
+* **Stock libraries.** The tags from `{% load i18n %}`, `{% load l10n %}`, `{% load tz %}`, `{% load static %}` and `{% load cache %}`, and the filters from `{% load l10n %}` (`localize`, `unlocalize`), `{% load tz %}` (`localtime`, `utc`, `timezone`), `{% load i18n %}` (`language_name`, `language_name_local`, `language_name_translated`, `language_bidi`) and all of `{% load humanize %}` (`intcomma`, `intword`, `ordinal`, `apnumber`, `naturalday`, `naturaltime`). The admin URL filters `admin_urlname` and `admin_urlquote` handle common model names and primary keys in Rust. A library that registers its own filters under these names keeps them.
 * **Admin and flatpages tags.** The admin's inclusion tags (`submit_row`, `result_list`, `pagination`, `admin_actions`, the object tools and the rest), `get_admin_log` and `get_flatpages` compile natively, so the admin's change form, change list and index pages no longer fall back to Django's parser. Their functions and queries still run in Python, with the live context.
 
 Checked against Django 5.2 and the development version with `engine.explain_template()`; see [Inspecting templates](#inspecting-templates).
@@ -122,16 +122,17 @@ Custom filters run in Python and are called as Django calls them: `is_safe`, `ne
 
 **Ported, with fallbacks for unusual input.** Some built-in filters hand only that input to Django, where Python or Django behave differently between versions:
 
-* `title` delegates contextual capital sigma and some Unicode case mappings to Django. Rust handles sharp s, Latin titlecase digraphs and the Armenian ligature և.
-* `urlize` and `urlizetrunc`: non-ASCII words, links with `[` or `]`, and links whose HTML entities decode to non-ASCII text.
-* `truncatechars_html` and `truncatewords_html`: HTML with comments, `<script>`-like elements, a bare `<`, or `<` and `>` inside an attribute value; numeric references to control characters; and text ending in an unfinished `&` reference.
+* `title` handles contextual Greek sigma, sharp s, Latin titlecase digraphs and Latin and Armenian ligatures in Rust. Greek iota subscript mappings and some other Unicode case mappings still use Django.
+* `urlize` and `urlizetrunc`: bare Unicode domains, Unicode email addresses, hosts requiring Unicode normalization, and links with `[` or `]` still use Django. Rust handles common multilingual HTTP(S) and `www.` links.
+* `truncatechars_html` and `truncatewords_html` use Django for comments, `<script>`-like elements, a bare `<`, a `<` inside an attribute value, numeric references to control characters and unfinished `&` references. A quoted `>` in an attribute is handled in Rust.
 * `striptags`: HTML with comments, `<script>`-like elements, loosely formed tags, or a reference without its `;`.
 * `json_script`: `timedelta`s, aware `time`s, subclasses of the JSON types and keys that aren't strings or ints.
 * `stringformat`: flags and conversions beyond `s d i x X o f F e E`, and values other than numbers, strings, `Decimal`s and objects printed with `%s`.
 * `floatformat`: values that aren't plain numbers or decimal strings, and precisions above 200.
-* `dictsort` and `dictsortreversed`: private paths, numeric strings, and numeric keys outside the native signed 64-bit integer path. `unordered_list`: nested generators and list subclasses.
+* `dictsort` and `dictsortreversed` use Django for private paths, numeric strings and index arguments outside the signed 64-bit range. Rust sorts arbitrary-size integer keys. Python handles comparisons involving NaN, custom objects or floats mixed with integers outside ±2⁵³.
+* `unordered_list` uses Django for nested generators and list subclasses.
 * `date`, `time` and the date formatter: values that aren't `date`, `time` or `datetime` objects (an empty string and `None` are native), and time zones other than `datetime.timezone` and `ZoneInfo`.
-* Printing values (`{{ value }}`): `Decimal`s written with an exponent or that aren't finite, floats with an exponent, subclasses of `int`, `float`, `Decimal`, `date`, `time` and `datetime`, and dates inside a `{% localize %}` block.
+* Printing values (`{{ value }}`): non-finite or very long `Decimal`s, exponent values beyond Django's 200-digit fixed-point limit, and subclasses of `int`, `float`, `Decimal`, `date`, `time` and `datetime`.
 * `localize` and `unlocalize`: the same numbers, `str` subclasses, and `unlocalize` of dates.
 * `localtime`, `utc` and `timezone`: `datetime` subclasses and tzinfos without an offset.
 * The `humanize` filters: subclasses, `intcomma` with an argument, `intword` above 2⁵³, and `naturalday` and `naturaltime` while a test has replaced the module's `datetime`.
@@ -269,11 +270,15 @@ from django_rusty_templates import Engine, capture_fallbacks
 template = Engine().from_string("{{ name|title }}")
 with capture_fallbacks() as report:
     template.render({"name": "alice"})
-    template.render({"name": "Σ"})
+    template.render({"name": "ᾼ"})
 
 print(report["dispatch"]["filter"])  # 2 filter evaluations
 print(report["filter"]["title"])     # 1 call to Django's title filter
 ```
+
+Run `uv run python scripts/profile_filter_handoffs.py` with a release build to compare warm renders of 100 values against Django. It checks output first, captures handoffs in a separate render and prints JSON with median timings in microseconds. The workloads include multilingual text, malformed HTML, sequence and numeric filters, and localized numbers and dates. Use `--number 1 --repeat 1` for a quick parity check.
+
+Run `uv run python scripts/profile_admin_render.py` to profile the admin index, user list and change form with 50 synthetic users in an in-memory database. It reports Python helper calls, handoffs and database queries during template rendering. Django still handles permissions, ORM access, URL resolution and preserving query parameters.
 
 Only observed counters appear. Each scope counts nested work on its own
 thread, including renders from other engines. Keep the scope on one thread

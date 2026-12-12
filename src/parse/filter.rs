@@ -110,6 +110,7 @@ fn stock_filter<T: Copy>(
         .copied()
 }
 
+const ADMIN_URLS: &str = "django.contrib.admin.templatetags.admin_urls";
 const HUMANIZE: &str = "django.contrib.humanize.templatetags.humanize";
 
 /// A library filter, natively handled when it is one of Django's own
@@ -150,11 +151,10 @@ fn external_filter(py: Python<'_>, filter: Py<PyAny>, argument: Option<Argument>
     };
     // Only check humanize when the filter comes from it, so templates that
     // don't use it never import the module.
+    let module = bound.getattr(intern!(py, "__module__")).ok();
+    let from_module = |name: &str| module.as_ref().is_some_and(|m| m.eq(name).unwrap_or(false));
     let humanize = || {
-        let from_humanize = bound
-            .getattr(intern!(py, "__module__"))
-            .is_ok_and(|module| module.eq(HUMANIZE).unwrap_or(false));
-        if !from_humanize {
+        if !from_module(HUMANIZE) {
             return None;
         }
         stock_filter(
@@ -191,6 +191,20 @@ fn external_filter(py: Python<'_>, filter: Py<PyAny>, argument: Option<Argument>
             kind,
             django: django(name),
         })
+    } else if from_module(ADMIN_URLS)
+        && let Some((name, takes_arg)) = stock_filter(
+            py,
+            bound,
+            ADMIN_URLS,
+            &[("admin_urlname", true), ("admin_urlquote", false)],
+        )
+        && argument.is_some() == takes_arg
+        && !matches!(
+            argument.as_ref().map(|arg| &arg.argument_type),
+            Some(ArgumentType::TranslatedText(_))
+        )
+    {
+        FilterType::AdminUrl(django(name))
     } else if let Some((name, field)) = i18n() {
         FilterType::LanguageInfo(LanguageInfoFilter {
             field,

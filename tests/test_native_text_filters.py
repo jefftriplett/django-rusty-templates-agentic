@@ -25,10 +25,11 @@ TITLES = [
     "straße ßeta",
     "ǆungla ǅ ǲ",
     "և",
-    # Left to Python for contextual casing and Unicode version differences.
     "ὈΔΥΣΣΕΎΣ ΣΟΦΟΣ",
     "ﬁre ﬂy",
+    # Left to Python for special mappings and Unicode version differences.
     "ᾳδης",
+    "ƛΣ ɤa ʕa ΑΣʕΣΣ",
     "ა ბ ǆ",
     "𐐨𐐩 deseret",
 ]
@@ -108,6 +109,10 @@ def test_truncation_counts_a_reference_as_one_character():
         "straße ßeta 1ß a'ß",
         "ǆungla ǅ ǲ Ǆǅǆ Ǉǈǉ Ǌǋǌ Ǳǲǳ",
         "և ևԱ Աև",
+        "Σ σ ς ΣΣΣ ΣΟΦΟΣ ὈΔΥΣΣΕΎΣ",
+        "σςΟΣ.Α ΟΣ'Α ΟΣ́Α ΟΣ́ Σ́Σ aΣ:Σ",
+        "ﬀ ﬁ ﬂ ﬃ ﬄ ﬅ ﬆ ﬓ ﬔ ﬕ ﬖ ﬗ",
+        "1ﬀ a'ﬁ aﬃ ﬂOWER Աﬓ",
     ],
 )
 def test_special_titlecase_stays_native(safe, text):
@@ -119,3 +124,36 @@ def test_special_titlecase_stays_native(safe, text):
         assert Engine().from_string(source).render(Context(data)) == expected
     assert report["dispatch"] == {"filter": 1}
     assert "filter" not in report
+
+
+@pytest.mark.parametrize("safe", [False, True])
+@pytest.mark.parametrize(
+    "expression", ["urlize", "urlizetrunc:20", "urlizetrunc:21", "urlizetrunc:22"]
+)
+@pytest.mark.parametrize(
+    "text",
+    [
+        "(https://bücher.de/東京).",
+        "https://例子.com/🙂?q=é&amp;x=1#δοκιμή",
+        "https://example.org/&#233;?q=%C3%A9",
+        "https://example.com/)é)",
+        "https://a.com/" + "é" * 2034,
+    ],
+)
+def test_native_unicode_link(safe, expression, text):
+    data = {"s": mark_safe(text) if safe else text}
+    source = "{{ s|" + expression + " }}"
+    expected = DjangoEngine().from_string(source).render(Context(data))
+    with capture_fallbacks() as report:
+        assert Engine().from_string(source).render(Context(data)) == expected
+    assert report == {"dispatch": {"filter": 1}}
+
+
+@pytest.mark.parametrize("expression", FILTERS)
+def test_native_quoted_attribute_with_greater_than(expression):
+    with capture_fallbacks() as report:
+        expected, actual = render_both(
+            "{{ s|" + expression + " }}", '<p title="a > b">one &amp; two three</p>'
+        )
+    assert actual == expected
+    assert report == {"dispatch": {"filter": 1}}
