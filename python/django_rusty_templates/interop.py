@@ -22,12 +22,14 @@ from django.template.defaulttags import (
     AutoEscapeControlNode,
     CommentNode,
     CsrfTokenNode,
+    CycleNode,
     FilterNode,
     FirstOfNode,
     ForNode,
     IfNode,
     LoadNode,
     NowNode,
+    ResetCycleNode,
     SpacelessNode,
     TemplateTagNode,
     URLNode,
@@ -439,7 +441,17 @@ class NativeParser(Parser):
                     node_start = self.starts[node.token]
                     node_end = node._native_end
                     span = node.load_prefix + self.source[node_start:node_end]
-                    if kind in NATIVE_LEAVES and self.native_leaf_supported(span):
+                    # Shared cycles and those targeted by a reset must
+                    # use the same Django render_context key throughout.
+                    independent_cycle = (
+                        kind is CycleNode
+                        and node.variable_name is None
+                        and not getattr(node, "_native_reset", False)
+                        and node.token.contents.split(maxsplit=1)[0] == "cycle"
+                    )
+                    if (
+                        kind in NATIVE_LEAVES or independent_cycle
+                    ) and self.native_leaf_supported(span):
                         return
                     for name in node.child_nodelists:
                         children = getattr(node, name, None)
@@ -531,6 +543,8 @@ class NativeParser(Parser):
             and not version_specific(token.contents)
         ):
             node = NativeVariableNode(node, self.native_engine)
+        if type(node) is ResetCycleNode:
+            node.node._native_reset = True
         if hasattr(node, "_native_end"):
             # A compiler returned a node it returned before, as `{% cycle %}`
             # does for a named cycle.
