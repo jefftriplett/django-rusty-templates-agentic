@@ -296,6 +296,12 @@ def test_contrib_admin_pages_compile_natively():
         dirs=[str(admin)],
         libraries={
             **LIBRARIES,
+            **(
+                {"admin_filters": "django.contrib.admin.templatetags.admin_filters"}
+                if django.VERSION >= (6, 1)
+                else {}
+            ),
+            "l10n": "django.templatetags.l10n",
             "admin_urls": "django.contrib.admin.templatetags.admin_urls",
             "i18n": "django.templatetags.i18n",
             "static": "django.templatetags.static",
