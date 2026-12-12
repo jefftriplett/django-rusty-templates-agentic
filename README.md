@@ -131,7 +131,7 @@ Custom filters run in Python and are called as Django calls them: `is_safe`, `ne
 * `floatformat`: values that aren't plain numbers or decimal strings, and precisions above 200.
 * `dictsort` and `dictsortreversed`: private paths, numeric strings, and numeric keys outside the native signed 64-bit integer path. `unordered_list`: nested generators and list subclasses.
 * `date`, `time` and the date formatter: values that aren't `date`, `time` or `datetime` objects (an empty string and `None` are native), and time zones other than `datetime.timezone` and `ZoneInfo`.
-* Printing values (`{{ value }}`): `Decimal`s written with an exponent or that aren't finite, floats with an exponent, subclasses of `int`, `float`, `Decimal`, `date`, `time` and `datetime`, and dates inside a `{% localize %}` block.
+* Printing values (`{{ value }}`): non-finite or very long `Decimal`s, exponent values beyond Django's 200-digit fixed-point limit, and subclasses of `int`, `float`, `Decimal`, `date`, `time` and `datetime`.
 * `localize` and `unlocalize`: the same numbers, `str` subclasses, and `unlocalize` of dates.
 * `localtime`, `utc` and `timezone`: `datetime` subclasses and tzinfos without an offset.
 * The `humanize` filters: subclasses, `intcomma` with an argument, `intword` above 2⁵³, and `naturalday` and `naturaltime` while a test has replaced the module's `datetime`.

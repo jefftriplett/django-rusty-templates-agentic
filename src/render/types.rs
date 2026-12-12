@@ -2391,11 +2391,10 @@ impl<'t, 'py> Content<'t, 'py> {
                     }
                     return Ok(());
                 }
-                // Inside `{% localize %}` the `use_l10n` override goes to Django.
                 if context.format_values
-                    && context.use_l10n.is_none()
                     && let Some(formatted) = localize_datetime(
                         &content,
+                        context.use_l10n,
                         context.use_tz,
                         &mut context.date_cache.borrow_mut(),
                     )?
@@ -2525,13 +2524,12 @@ impl<'t, 'py> Content<'t, 'py> {
                         number
                     }));
                 }
-                if context.use_l10n.is_none()
-                    && let Some(formatted) = localize_datetime(
-                        &content,
-                        context.use_tz,
-                        &mut context.date_cache.borrow_mut(),
-                    )?
-                {
+                if let Some(formatted) = localize_datetime(
+                    &content,
+                    context.use_l10n,
+                    context.use_tz,
+                    &mut context.date_cache.borrow_mut(),
+                )? {
                     return Ok(Cow::Owned(if context.autoescape {
                         encode_quoted_attribute(&formatted).into_owned()
                     } else {

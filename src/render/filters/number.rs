@@ -310,6 +310,61 @@ pub struct DecimalNumber {
     pub(crate) exponent: i64,
 }
 
+/// Django's largest `Decimal` size, digits plus exponent, before
+/// `numberformat.format()` switches to scientific notation.
+pub const MAX_DECIMAL_SIZE: usize = 200;
+
+/// `"{:f}".format(Decimal(...))`, split into sign, integer and fraction.
+/// `None` beyond the size Django formats in scientific notation.
+pub fn fixed_point(number: &DecimalNumber) -> Option<Rounded> {
+    let leading_zeros = number
+        .digits
+        .iter()
+        .take_while(|&&digit| digit == 0)
+        .count()
+        .min(number.digits.len().saturating_sub(1));
+    let coefficient = &number.digits[leading_zeros..];
+    if coefficient.is_empty() {
+        return None;
+    }
+    let exponent = number.exponent.unsigned_abs();
+    if usize::try_from(exponent).ok()? + coefficient.len() > MAX_DECIMAL_SIZE {
+        return None;
+    }
+    let to_text = |digits: &[u8]| -> String {
+        digits
+            .iter()
+            .map(|&digit| char::from(b'0' + digit))
+            .collect()
+    };
+    let (integer, fraction) = if number.exponent >= 0 {
+        if coefficient == [0] {
+            // `Decimal("0E+3")` formats as "0".
+            ("0".to_string(), String::new())
+        } else {
+            let zeros = usize::try_from(number.exponent).ok()?;
+            (to_text(coefficient) + &"0".repeat(zeros), String::new())
+        }
+    } else {
+        let places = usize::try_from(exponent).ok()?;
+        if coefficient.len() > places {
+            let split = coefficient.len() - places;
+            (
+                to_text(&coefficient[..split]),
+                to_text(&coefficient[split..]),
+            )
+        } else {
+            let zeros = "0".repeat(places - coefficient.len());
+            ("0".to_string(), zeros + &to_text(coefficient))
+        }
+    };
+    Some(Rounded {
+        sign: number.sign,
+        integer,
+        fraction,
+    })
+}
+
 impl DecimalNumber {
     /// Parses Python's `str()` of a number. Infinities and NaNs return `None`.
     pub(crate) fn parse(text: &str) -> Option<Self> {

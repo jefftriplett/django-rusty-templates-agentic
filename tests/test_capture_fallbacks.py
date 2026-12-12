@@ -51,7 +51,9 @@ def test_native_template_can_fall_back_per_value():
 def test_filter_and_word_handoffs_are_separate():
     template = Engine().from_string("{{ x|floatformat:201 }} {{ url|urlize }}")
     with capture_fallbacks() as report:
-        output = template.render({"x": 3, "url": "https://example.com/a[b]c https://example.com/a[b]c"})
+        output = template.render(
+            {"x": 3, "url": "https://example.com/a[b]c https://example.com/a[b]c"}
+        )
     assert output.startswith("3." + "0" * 201)
     assert output.count("<a ") == 2
     assert report["filter"] == {"floatformat": 1}
@@ -140,7 +142,7 @@ def test_service_formatting_and_signal_exports():
     template_rendered.connect(receiver)
     try:
         with capture_fallbacks() as report:
-            assert template.render({"value": 1e21}).startswith("/assets/logo 1")
+            assert template.render({"value": 1e250}).startswith("/assets/logo 1")
     finally:
         template_rendered.disconnect(receiver)
     assert report["service"] == {"static_url": 1}

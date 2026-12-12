@@ -24,8 +24,8 @@ mod truncate;
 
 pub use date::DATE_FILTER;
 pub(crate) use number::{
-    DecimalNumber, Rounded, Sign, decimal_text, floatformat, number_format, python_float_repr,
-    python_float_str,
+    DecimalNumber, MAX_DECIMAL_SIZE, Rounded, Sign, decimal_text, fixed_point, floatformat,
+    number_format, python_float_repr, python_float_str,
 };
 pub use number::{FileSizeStrings, FloatNumberFormats, NumberOptions};
 pub(crate) use shared::{Blank, is_exact_safe_string};
