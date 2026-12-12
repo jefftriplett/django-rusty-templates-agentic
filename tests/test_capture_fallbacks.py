@@ -44,7 +44,7 @@ def test_native_template_can_fall_back_per_value():
     assert engine.explain_template(source)["mode"] == "native"
     template = engine.from_string(source)
     with capture_fallbacks() as report:
-        assert template.render({"items": ["abc", "Σ", "Σ"]}) == "AbcΣΣ"
+        assert template.render({"items": ["abc", "ᾼ", "ᾼ"]}) == "Abcᾼᾼ"
     assert report == {"dispatch": {"filter": 3}, "filter": {"title": 2}}
 
 
@@ -94,9 +94,9 @@ def test_nested_scopes_include_child_templates_and_stop_after_errors():
     with capture_fallbacks() as outer:
         with pytest.raises(RuntimeError, match="original"):
             with capture_fallbacks() as inner:
-                assert template.render({"x": "Σ"}) == "Σ"
+                assert template.render({"x": "ᾼ"}) == "ᾼ"
                 failing.render({})
-        assert template.render({"x": "Σ"}) == "Σ"
+        assert template.render({"x": "ᾼ"}) == "ᾼ"
     assert inner["filter"] == {"title": 1}
     assert outer["filter"] == {"title": 2}
     with capture_fallbacks() as empty:
@@ -109,7 +109,7 @@ def test_thread_isolation():
 
     def worker():
         with capture_fallbacks() as report:
-            assert template.render({"x": "Σ"}) == "Σ"
+            assert template.render({"x": "ᾼ"}) == "ᾼ"
         return report
 
     with ThreadPoolExecutor(max_workers=1) as executor, capture_fallbacks() as outer:

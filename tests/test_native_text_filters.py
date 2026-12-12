@@ -25,10 +25,11 @@ TITLES = [
     "straße ßeta",
     "ǆungla ǅ ǲ",
     "և",
-    # Left to Python for contextual casing and Unicode version differences.
     "ὈΔΥΣΣΕΎΣ ΣΟΦΟΣ",
     "ﬁre ﬂy",
+    # Left to Python for special mappings and Unicode version differences.
     "ᾳδης",
+    "ƛΣ ɤa ʕa ΑΣʕΣΣ",
     "ა ბ ǆ",
     "𐐨𐐩 deseret",
 ]
@@ -108,6 +109,10 @@ def test_truncation_counts_a_reference_as_one_character():
         "straße ßeta 1ß a'ß",
         "ǆungla ǅ ǲ Ǆǅǆ Ǉǈǉ Ǌǋǌ Ǳǲǳ",
         "և ևԱ Աև",
+        "Σ σ ς ΣΣΣ ΣΟΦΟΣ ὈΔΥΣΣΕΎΣ",
+        "σςΟΣ.Α ΟΣ'Α ΟΣ́Α ΟΣ́ Σ́Σ aΣ:Σ",
+        "ﬀ ﬁ ﬂ ﬃ ﬄ ﬅ ﬆ ﬓ ﬔ ﬕ ﬖ ﬗ",
+        "1ﬀ a'ﬁ aﬃ ﬂOWER Աﬓ",
     ],
 )
 def test_special_titlecase_stays_native(safe, text):

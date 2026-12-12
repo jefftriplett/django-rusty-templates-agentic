@@ -122,7 +122,7 @@ Custom filters run in Python and are called as Django calls them: `is_safe`, `ne
 
 **Ported, with fallbacks for unusual input.** Some built-in filters hand only that input to Django, where Python or Django behave differently between versions:
 
-* `title` delegates contextual capital sigma and some Unicode case mappings to Django. Rust handles sharp s, Latin titlecase digraphs and the Armenian ligature և.
+* `title` handles contextual Greek sigma, sharp s, Latin titlecase digraphs and Latin and Armenian ligatures in Rust. Greek iota subscript mappings and some other Unicode case mappings still use Django.
 * `urlize` and `urlizetrunc`: non-ASCII words, links with `[` or `]`, and links whose HTML entities decode to non-ASCII text.
 * `truncatechars_html` and `truncatewords_html`: HTML with comments, `<script>`-like elements, a bare `<`, or `<` and `>` inside an attribute value; numeric references to control characters; and text ending in an unfinished `&` reference.
 * `striptags`: HTML with comments, `<script>`-like elements, loosely formed tags, or a reference without its `;`.
@@ -269,7 +269,7 @@ from django_rusty_templates import Engine, capture_fallbacks
 template = Engine().from_string("{{ name|title }}")
 with capture_fallbacks() as report:
     template.render({"name": "alice"})
-    template.render({"name": "Σ"})
+    template.render({"name": "ᾼ"})
 
 print(report["dispatch"]["filter"])  # 2 filter evaluations
 print(report["filter"]["title"])     # 1 call to Django's title filter

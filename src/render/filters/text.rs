@@ -1415,10 +1415,18 @@ fn title_ascii(text: &str) -> String {
 /// `title_ascii` for text in the scripts whose case rules Rust and Python
 /// share: Latin, Greek, Cyrillic and Armenian, mixed with any uncased text.
 ///
-/// Leave contextual sigma and cased letters past Armenian to Python,
-/// where the two Unicode versions may differ.
+/// Leave more recent scripts and Greek iota subscript mappings to Python.
 fn title_unicode(text: &str) -> Option<String> {
     let mut title: Vec<char> = Vec::with_capacity(text.len());
+    // Only the three sigma forms lowercase to σ or ς. Take them in order
+    // from the whole string so Rust handles Final_Sigma across case-ignorable
+    // punctuation and combining marks. Word initials still use titlecase.
+    let lowercase = text.contains('Σ').then(|| text.to_lowercase());
+    let mut sigmas = lowercase
+        .as_deref()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| matches!(c, 'σ' | 'ς'));
     let mut previous_cased = false;
     for character in text.chars() {
         if character.is_ascii() {
@@ -1442,10 +1450,19 @@ fn title_unicode(text: &str) -> Option<String> {
             _ => None,
         };
         let cased = digraph.is_some() || character.is_lowercase() || character.is_uppercase();
-        if character == 'Σ' || (cased && code >= 0x590) || (0x1F00..=0x1FFF).contains(&code) {
+        let ligature = matches!(code, 0xfb00..=0xfb06 | 0xfb13..=0xfb17);
+        // Unicode 16 added capitals for ƛ and ɤ, and Unicode 17
+        // changed ʕ from a lowercase letter to an uncased one.
+        if matches!(character, 'ƛ' | 'ɤ' | 'ʕ')
+            || (0x1f80..=0x1fff).contains(&code)
+            || (cased && code >= 0x590 && !ligature && !(0x1f00..=0x1f7f).contains(&code))
+        {
             return None;
         }
-        if !cased {
+        if lowercase.is_some() && matches!(character, 'Σ' | 'σ' | 'ς') {
+            let lower = sigmas.next()?;
+            title.push(if previous_cased { lower } else { 'Σ' });
+        } else if !cased {
             title.push(character);
         } else if previous_cased {
             title.extend(character.to_lowercase());
@@ -1455,6 +1472,11 @@ fn title_unicode(text: &str) -> Option<String> {
             match character {
                 'ß' => title.extend(['S', 's']),
                 'և' => title.extend(['Ե', 'ւ']),
+                _ if ligature => {
+                    let mut letters = character.to_uppercase();
+                    title.push(letters.next()?);
+                    title.extend(letters.flat_map(char::to_lowercase));
+                }
                 _ => title.extend(character.to_uppercase()),
             }
         }
