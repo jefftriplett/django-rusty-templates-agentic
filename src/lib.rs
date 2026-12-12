@@ -17,6 +17,7 @@ macro_rules! todo {
 }
 
 mod error;
+mod fallbacks;
 mod filters;
 mod gc;
 mod language_cache;

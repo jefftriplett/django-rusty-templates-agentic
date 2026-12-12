@@ -136,6 +136,7 @@ impl ResolveFilter for CenterFilter {
                 centered.extend(std::iter::repeat_n(' ', padding - left));
                 return Ok(Some(content.map_content(|_| Cow::Owned(centered))));
             }
+            crate::fallbacks::record("filter", "center");
             let centered = py
                 .import("django.template.defaultfilters")?
                 .getattr("center")?
@@ -1175,6 +1176,7 @@ fn urlize_text(
         kwargs.set_item("trim_url_limit", limit)?;
         kwargs.set_item("nofollow", true)?;
         kwargs.set_item("autoescape", autoescape)?;
+        crate::fallbacks::record("helper", "urlizer.word");
         let link: String = urlizer.call((word,), Some(&kwargs))?.str()?.extract()?;
         output.push_str(&link);
         links.insert(piece, link);
@@ -1413,10 +1415,8 @@ fn title_ascii(text: &str) -> String {
 /// `title_ascii` for text in the scripts whose case rules Rust and Python
 /// share: Latin, Greek, Cyrillic and Armenian, mixed with any uncased text.
 ///
-/// `None` leaves the text to Python. That is for a letter whose titlecase
-/// isn't its uppercase (`ß` is `Ss`, `ǆ` is `ǅ`), a capital sigma, which
-/// lowercases by position, and cased letters past Armenian, where the two
-/// Unicode versions may differ.
+/// Leave contextual sigma and cased letters past Armenian to Python,
+/// where the two Unicode versions may differ.
 fn title_unicode(text: &str) -> Option<String> {
     let mut title: Vec<char> = Vec::with_capacity(text.len());
     let mut previous_cased = false;
@@ -1431,20 +1431,32 @@ fn title_unicode(text: &str) -> Option<String> {
             continue;
         }
         let code = u32::from(character);
-        let special = matches!(
-            code,
-            0xDF | 0x1C4..=0x1CC | 0x1F1..=0x1F3 | 0x3A3 | 0x587 | 0x1F00..=0x1FFF
-        );
-        let cased = character.is_lowercase() || character.is_uppercase();
-        if special || (cased && code >= 0x590) {
+        // Python titlecases the first cased character and lowercases
+        // subsequent ones. Titlecase digraphs are themselves cased even
+        // though is_uppercase() and is_lowercase() both return false.
+        let digraph = match character {
+            'Ǆ'..='ǆ' => Some('ǅ'),
+            'Ǉ'..='ǉ' => Some('ǈ'),
+            'Ǌ'..='ǌ' => Some('ǋ'),
+            'Ǳ'..='ǳ' => Some('ǲ'),
+            _ => None,
+        };
+        let cased = digraph.is_some() || character.is_lowercase() || character.is_uppercase();
+        if character == 'Σ' || (cased && code >= 0x590) || (0x1F00..=0x1FFF).contains(&code) {
             return None;
         }
         if !cased {
             title.push(character);
         } else if previous_cased {
             title.extend(character.to_lowercase());
+        } else if let Some(letter) = digraph {
+            title.push(letter);
         } else {
-            title.extend(character.to_uppercase());
+            match character {
+                'ß' => title.extend(['S', 's']),
+                'և' => title.extend(['Ե', 'ւ']),
+                _ => title.extend(character.to_uppercase()),
+            }
         }
         previous_cased = cased;
     }
@@ -1494,6 +1506,7 @@ impl ResolveFilter for TitleFilter {
         } else if let Some(title) = title_unicode(text) {
             title
         } else {
+            crate::fallbacks::record("filter", "title");
             TITLE_FILTER
                 .import(py, "django.template.defaultfilters", "title")?
                 .call1((text.as_ref(),))?

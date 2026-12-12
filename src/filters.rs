@@ -608,6 +608,7 @@ pub struct HumanizeFilter {
 /// Django-backed filters preserve Python protocol and escaping behavior.
 #[derive(Clone, Debug)]
 pub struct DjangoFilter {
+    pub name: &'static str,
     pub filter: Gc<Py<PyAny>>,
     pub argument: Option<Argument>,
 }

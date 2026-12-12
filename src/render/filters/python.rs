@@ -48,7 +48,7 @@ impl ResolveFilter for ExternalFilter {
             }
             _ => resolve_django_argument(self.argument.as_ref(), py, template, context)?,
         };
-        call_django_filter(self.filter.bind(py), variable, argument, py, context)
+        call_django_filter(self.filter.bind(py), variable, argument, py, context, None)
     }
 }
 
@@ -95,7 +95,14 @@ impl DjangoFilter {
         py: Python<'py>,
         context: &mut Context,
     ) -> ResolveResult<'t, 'py> {
-        call_django_filter(self.filter.bind(py), variable, argument, py, context)
+        call_django_filter(
+            self.filter.bind(py),
+            variable,
+            argument,
+            py,
+            context,
+            Some(self.name),
+        )
     }
 }
 
@@ -134,6 +141,7 @@ fn call_django_filter<'t, 'py>(
     argument: ResolvedArgument<'t, 'py>,
     py: Python<'py>,
     context: &mut Context,
+    name: Option<&'static str>,
 ) -> ResolveResult<'t, 'py> {
     let value = variable.unwrap_or_else(|| "".as_content());
     if filter.is(TIME_FILTER.import(py, "django.template.defaultfilters", "time")?) {
@@ -167,6 +175,10 @@ fn call_django_filter<'t, 'py>(
     } else {
         None
     };
+    match name {
+        Some(name) => crate::fallbacks::record("filter", name),
+        None => crate::fallbacks::record("callback", "filter"),
+    }
     let result = filter.call(pyo3::types::PyTuple::new(py, args)?, kwargs.as_ref())?;
     let result = if preserve_safe {
         MARK_FILTER_SAFE
@@ -221,6 +233,7 @@ impl ResolveFilter for PprintFilter {
         let Some(value) = value else {
             return self.django.resolve(variable, py, template, context);
         };
+        crate::fallbacks::record("helper", "pprint.pformat");
         let formatted = match PFORMAT.import(py, "pprint", "pformat")?.call1((value,)) {
             Ok(formatted) => formatted.str()?.to_str()?.to_string(),
             Err(error) if error.is_instance_of::<pyo3::exceptions::PyException>(py) => format!(

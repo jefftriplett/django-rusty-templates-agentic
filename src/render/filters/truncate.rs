@@ -223,6 +223,7 @@ fn truncate_chars_html(
     // Passing the cached translation saves Django's `pgettext` calls: one
     // to size the text and one for each truncation.
     // `chars(num, truncate, html)` has this order in every supported version.
+    crate::fallbacks::record("helper", "Truncator.chars");
     let truncated = TRUNCATOR
         .import(py, "django.utils.text", "Truncator")?
         .call1((text,))?

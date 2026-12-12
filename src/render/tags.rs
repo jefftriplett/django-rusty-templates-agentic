@@ -119,6 +119,7 @@ impl Resolve for Url {
                         .unwrap_or_else(|| "".as_content()),
                 )?;
             }
+            crate::fallbacks::record("service", "reverse");
             reverse.call1((
                 view_name,
                 py.None(),
@@ -131,6 +132,7 @@ impl Resolve for Url {
             for (key, value) in &self.kwargs {
                 kwargs.set_item(key, value.resolve(py, template, context, failures)?)?;
             }
+            crate::fallbacks::record("service", "reverse");
             reverse.call1((view_name, py.None(), py.None(), kwargs, current_app))
         };
         let url = match url {
@@ -630,6 +632,7 @@ fn render_python_node<'py>(
     let live = context.formatting_context.as_ref().ok_or_else(|| {
         pyo3::exceptions::PyRuntimeError::new_err("Interop regions require a live Django Context")
     })?;
+    crate::fallbacks::record("callback", "python_node");
     let output = node
         .0
         .bind(py)
@@ -1096,6 +1099,7 @@ impl Render for Tag {
                     python_context.setattr("request", request.bind(py))?;
                 }
                 args.push_front(python_context);
+                crate::fallbacks::record("tag", "querystring");
                 let output = tag
                     .func
                     .bind(py)
@@ -1649,6 +1653,7 @@ fn call_tag<'py>(
     kwargs: Option<Bound<'py, PyDict>>,
 ) -> Result<Bound<'py, PyAny>, PyRenderError> {
     let func = func.bind(py);
+    crate::fallbacks::record("callback", "simple_tag");
     match func.call(
         PyTuple::new(py, args).expect("All arguments should be valid Python objects"),
         kwargs.as_ref(),
@@ -2040,6 +2045,7 @@ impl InclusionTag {
     ) -> Result<T, PyRenderError> {
         let mut args = build_args(py, template, context, &self.call.args)?;
         let kwargs = build_kwargs(py, template, context, &self.call.kwargs)?;
+        crate::fallbacks::record("callback", "inclusion_tag");
         let func = self.call.func.bind(py);
         // Django passes the live context, so changes the function makes
         // reach later nodes.
@@ -2442,6 +2448,7 @@ impl Render for FirstOf {
                             .import(py, "django.utils.safestring", "SafeString")?
                             .call1((output.as_ref(),))?
                     } else {
+                        crate::fallbacks::record("format", "render_value_in_context");
                         RENDER_FIRSTOF_VALUE
                             .import(py, "django.template.base", "render_value_in_context")?
                             .call1((content.to_py(py), context.django_context(py)?))?

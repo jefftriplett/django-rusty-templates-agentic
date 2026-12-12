@@ -101,13 +101,13 @@ fn stock_filter<T: Copy>(
     py: Python<'_>,
     filter: &Bound<'_, PyAny>,
     module: &str,
-    names: &[(&str, T)],
-) -> Option<T> {
+    names: &[(&'static str, T)],
+) -> Option<(&'static str, T)> {
     let module = py.import(module).ok()?;
     names
         .iter()
         .find(|(name, _)| module.getattr(*name).is_ok_and(|django| django.is(filter)))
-        .map(|(_, kind)| *kind)
+        .copied()
 }
 
 const HUMANIZE: &str = "django.contrib.humanize.templatetags.humanize";
@@ -171,29 +171,30 @@ fn external_filter(py: Python<'_>, filter: Py<PyAny>, argument: Option<Argument>
             ],
         )
     };
-    let django = || DjangoFilter {
+    let django = |name| DjangoFilter {
+        name,
         filter: Gc::new(filter.clone_ref(py)),
         argument: argument.clone(),
     };
-    if let Some(conversion) = tz {
+    if let Some((name, conversion)) = tz {
         FilterType::Tz(TzFilter {
             conversion,
-            django: django(),
+            django: django(name),
         })
-    } else if let Some(localize) = l10n() {
+    } else if let Some((name, localize)) = l10n() {
         FilterType::L10n(L10nFilter {
             localize,
-            django: django(),
+            django: django(name),
         })
-    } else if let Some(kind) = humanize() {
+    } else if let Some((name, kind)) = humanize() {
         FilterType::Humanize(HumanizeFilter {
             kind,
-            django: django(),
+            django: django(name),
         })
-    } else if let Some(field) = i18n() {
+    } else if let Some((name, field)) = i18n() {
         FilterType::LanguageInfo(LanguageInfoFilter {
             field,
-            django: django(),
+            django: django(name),
         })
     } else {
         FilterType::External(ExternalFilter::new(filter, argument))
@@ -287,6 +288,7 @@ impl Filter {
                 (FilterArgument::Forbidden, None) => None,
             };
             let django = DjangoFilter {
+                name: builtin.name(),
                 filter: parser.builtin_filter(builtin, at)?,
                 argument,
             };

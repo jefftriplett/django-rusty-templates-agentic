@@ -11,6 +11,8 @@ SOURCES = [
     "{% with name='inner' %}{{ name }}{% endwith %}{{ name }}",
     "{% for name in items %}{{ name }}{% endfor %}{{ name }}",
     "{{ add }}{{ late }}|{{ change }}{{ name }}|{{ drop }}[{{ name }}]",
+    "{% with name='inner' %}{{ change }}{{ name }}{% endwith %}{{ name }}",
+    "{% if True %}{{ add }}{{ late }}{% endif %}",
     "{% cycle 'a' 'b' as name %}{{ name }}",
     "{% if True %}{{ name|upper }}{% endif %}{{ items|length }}",
 ]
@@ -63,17 +65,7 @@ SHAPES = [plain, pushed, updated, changed_builtins, subclass, empty]
 
 @pytest.mark.parametrize("shape", SHAPES, ids=lambda shape: shape.__name__)
 @pytest.mark.parametrize("source", SOURCES)
-def test_context_shapes_match_django(request, shape, source):
-    if source.startswith("{{ add }}") and shape in (
-        updated,
-        changed_builtins,
-        subclass,
-    ):
-        # Other shapes are still flattened up front, so a dict changed while
-        # rendering isn't seen, as it is in Django and for `Context(dict)`.
-        request.applymarker(
-            pytest.mark.xfail(strict=True, reason="flattened before rendering")
-        )
+def test_context_shapes_match_django(shape, source):
     expected_context = shape()
     expected = DjangoEngine().from_string(source).render(expected_context)
     context = shape()

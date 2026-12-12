@@ -54,6 +54,7 @@ impl Render for StockNode {
             }
             Self::Static { path, target } => {
                 let path = value(path, py, template, context)?;
+                crate::fallbacks::record("service", "static_url");
                 let output = service
                     .getattr("static_url")?
                     .call1((path, context.autoescape))?;
@@ -191,6 +192,7 @@ impl Render for StockNode {
                     .as_ref()
                     .map(|expression| value(expression, py, template, context))
                     .transpose()?;
+                crate::fallbacks::record("service", "cache_entry");
                 let entry = service.getattr("cache_entry")?.call1((
                     timeout,
                     name,
@@ -273,6 +275,7 @@ impl StockNode {
         } else {
             message_context
         };
+        crate::fallbacks::record("service", "translate");
         Ok(if filters.is_empty() {
             service.getattr("render_translation")?.call1((
                 input,
@@ -375,6 +378,7 @@ impl StockNode {
                 None
             };
             let translate = || {
+                crate::fallbacks::record("service", "block_translation_message");
                 service.getattr("block_translation_message")?.call1((
                     singular,
                     plural,

@@ -211,6 +211,11 @@ def main():
         type=Path,
         help="Save outcomes, tracebacks, skips, versions, and reference commit",
     )
+    parser.add_argument(
+        "--capture-fallbacks",
+        action="store_true",
+        help="Include runtime handoff counters in --json-output",
+    )
     parser.add_argument("--raw-output", type=Path)
     parser.add_argument(
         "--fallback-allowlist",
@@ -220,6 +225,8 @@ def main():
     )
     parser.add_argument("tests", nargs="*")
     args = parser.parse_args()
+    if args.capture_fallbacks and not args.json_output:
+        parser.error("--capture-fallbacks requires --json-output")
     args.tests = args.tests or default_test_labels(args.django_version)
     try:
         checkout, commit = prepare_checkout(args)
@@ -245,6 +252,7 @@ def main():
                 **os.environ,
                 "PYTHONPATH": os.pathsep.join(pythonpath),
                 "RUSTY_AUDIT_JSON": str(results_path),
+                "RUSTY_CAPTURE_FALLBACKS": "1" if args.capture_fallbacks else "0",
             },
             capture_output=True,
             text=True,

@@ -10,7 +10,6 @@ pub mod django_rusty_templates {
     use std::sync::{Arc, Mutex, OnceLock};
 
     use crate::gc::{Gc, GcOnceLock, Trace};
-    use encoding_rs::Encoding;
     use pyo3::exceptions::{
         PyAttributeError, PyException, PyImportError, PyNotImplementedError, PyOverflowError,
         PyTypeError, PyValueError,
@@ -38,6 +37,18 @@ pub mod django_rusty_templates {
     import_exception!(django.template.exceptions, TemplateSyntaxError);
     import_exception!(django.template.library, InvalidTemplateLibrary);
     import_exception!(django.urls, NoReverseMatch);
+
+    #[pyfunction]
+    fn _start_fallbacks() {
+        crate::fallbacks::start();
+    }
+
+    #[pyfunction]
+    fn _finish_fallbacks() -> PyResult<crate::fallbacks::Report> {
+        crate::fallbacks::finish().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("No fallback capture on this thread")
+        })
+    }
 
     static DJANGO_CONTEXT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
@@ -659,14 +670,12 @@ pub mod django_rusty_templates {
     fn get_template_loaders(
         py: Python<'_>,
         template_loaders: Bound<'_, PyIterator>,
-        encoding: &'static Encoding,
         dirs: &Vec<PathBuf>,
     ) -> PyResult<Vec<Loader>> {
         template_loaders
             .map(|template_loader| {
-                template_loader.and_then(|template_loader| {
-                    find_template_loader(py, template_loader, encoding, dirs)
-                })
+                template_loader
+                    .and_then(|template_loader| find_template_loader(py, template_loader, dirs))
             })
             .collect()
     }
@@ -674,11 +683,10 @@ pub mod django_rusty_templates {
     fn find_template_loader(
         py: Python<'_>,
         loader: Bound<'_, PyAny>,
-        encoding: &'static Encoding,
         dirs: &Vec<PathBuf>,
     ) -> PyResult<Loader> {
         if let Ok(loader_str) = loader.extract::<String>() {
-            return map_loader(py, &loader_str, None, encoding, dirs);
+            return map_loader(py, &loader_str, None, dirs);
         }
 
         let (loader_path, args) = unpack(&loader).map_err(|e| {
@@ -690,14 +698,13 @@ pub mod django_rusty_templates {
             invalid
         })?;
 
-        map_loader(py, &loader_path, Some(args), encoding, dirs)
+        map_loader(py, &loader_path, Some(args), dirs)
     }
 
     fn map_loader(
         py: Python<'_>,
         loader_path: &str,
         args: Option<Bound<'_, PyAny>>,
-        encoding: &'static Encoding,
         dirs: &Vec<PathBuf>,
     ) -> PyResult<Loader> {
         match loader_path {
@@ -713,14 +720,12 @@ pub mod django_rusty_templates {
                     .unwrap_or_else(|| dirs.clone());
 
                 Ok(Loader::FileSystem(if uses_engine_dirs {
-                    FileSystemLoader::with_engine_dirs(paths, encoding)
+                    FileSystemLoader::with_engine_dirs(paths)
                 } else {
-                    FileSystemLoader::new(paths, encoding)
+                    FileSystemLoader::new(paths)
                 }))
             }
-            "django.template.loaders.app_directories.Loader" => {
-                Ok(Loader::AppDirs(AppDirsLoader::new(encoding)))
-            }
+            "django.template.loaders.app_directories.Loader" => Ok(Loader::AppDirs(AppDirsLoader)),
             "django.template.loaders.locmem.Loader" => {
                 let templates = args
                     .map(|arg| arg.extract())
@@ -737,7 +742,7 @@ pub mod django_rusty_templates {
                         )
                     })?
                     .try_iter()?
-                    .map(|inner_loader| find_template_loader(py, inner_loader?, encoding, dirs))
+                    .map(|inner_loader| find_template_loader(py, inner_loader?, dirs))
                     .collect::<PyResult<Vec<_>>>()?;
 
                 Ok(Loader::Cached(CachedLoader::new(nested_loaders)))
@@ -757,8 +762,6 @@ pub mod django_rusty_templates {
         debug: AtomicBool,
         template_loaders: Mutex<Vec<Loader>>,
         string_if_invalid: String,
-        #[expect(dead_code, reason = "file_charset decoding is not wired up yet")]
-        encoding: &'static Encoding,
         pub file_charset: String,
         configuration: Option<Py<PyDict>>,
         builtins: Vec<String>,
@@ -898,7 +901,6 @@ pub mod django_rusty_templates {
                 debug: AtomicBool::new(false),
                 template_loaders: Mutex::new(Vec::new()),
                 string_if_invalid: String::new(),
-                encoding: encoding_rs::UTF_8,
                 file_charset: "utf-8".to_string(),
                 configuration: None,
                 builtins: Vec::new(),
@@ -1176,8 +1178,6 @@ pub mod django_rusty_templates {
                 .map(|name| import_string.call1((name,)).map(pyo3::Bound::unbind))
                 .collect::<PyResult<Vec<_>>>()?;
 
-            let encoding =
-                Encoding::for_label(file_charset.as_bytes()).unwrap_or(encoding_rs::UTF_8);
             let template_loaders = match loaders {
                 Some(_) if app_dirs => {
                     let err = ImproperlyConfigured::new_err(
@@ -1185,13 +1185,11 @@ pub mod django_rusty_templates {
                     );
                     return Err(err);
                 }
-                Some(loaders) => get_template_loaders(py, loaders.try_iter()?, encoding, &dirs)?,
+                Some(loaders) => get_template_loaders(py, loaders.try_iter()?, &dirs)?,
                 None => {
-                    let filesystem_loader = Loader::FileSystem(FileSystemLoader::with_engine_dirs(
-                        dirs.clone(),
-                        encoding,
-                    ));
-                    let appdirs_loader = Loader::AppDirs(AppDirsLoader::new(encoding));
+                    let filesystem_loader =
+                        Loader::FileSystem(FileSystemLoader::with_engine_dirs(dirs.clone()));
+                    let appdirs_loader = Loader::AppDirs(AppDirsLoader);
                     let loaders = if app_dirs {
                         vec![filesystem_loader, appdirs_loader]
                     } else {
@@ -1267,7 +1265,6 @@ pub mod django_rusty_templates {
                 debug: AtomicBool::new(debug),
                 template_loaders: template_loaders.into(),
                 string_if_invalid,
-                encoding,
                 file_charset,
                 configuration: Some(configuration.unbind()),
                 builtins,
@@ -2106,6 +2103,7 @@ pub mod django_rusty_templates {
                 Err(crate::parse::PyParseError::Unimplemented(error))
                     if error.fallback() == Fallback::Django =>
                 {
+                    crate::fallbacks::record("parser", "django");
                     python_renderer = Some(Gc::new(
                         py.import("django_rusty_templates.interop")?
                             .getattr("compile_template")?
@@ -2474,6 +2472,9 @@ pub mod django_rusty_templates {
                     let kwargs = PyDict::new(py);
                     kwargs.set_item("sender", &template)?;
                     kwargs.set_item("template", &template)?;
+                    if context.formatting_context.is_none() {
+                        crate::fallbacks::record("context", "signal_export");
+                    }
                     kwargs.set_item("context", context.django_context(py)?)?;
                     signal.call_method("send", (), Some(&kwargs))?;
                 }
@@ -3017,7 +3018,7 @@ pub mod django_rusty_templates {
     /// caller's dict, which `Context.__init__` stores without copying. Reading
     /// it lazily skips `flatten()`, which copied every key on every render.
     /// `None` for anything else, such as a pushed context or changed
-    /// built-ins, which is flattened as before.
+    /// built-ins, which need the live context stack.
     fn plain_context_dict<'py>(
         py: Python<'py>,
         context: &Bound<'py, PyAny>,
@@ -3144,51 +3145,25 @@ pub mod django_rusty_templates {
                         .getattr("template")
                         .is_ok_and(|template| !template.is_none())
                 });
-            // Importing large caller contexts costs more than binding a live
-            // Context for flat templates. Keep small contexts and subclasses on
-            // their existing path, and scoped tags on the native scope bridge.
-            // Dense templates benefit from native lookup per variable; reserve
-            // this path for at least eight bindings per rendering node.
-            // A plain `Context(dict)` is read lazily below, which beats both.
+            // A plain Context can read its caller dict lazily. Keep other
+            // unbound contexts live so callbacks can mutate any layer and
+            // later lookups still see Django's scope and shadowing rules.
             let plain_input = match &context {
-                Some(input) if is_django_context && !already_bound => {
-                    plain_context_dict(py, input, context_class)?.is_some()
-                }
-                _ => false,
+                Some(input) if is_django_context => plain_context_dict(py, input, context_class)?,
+                _ => None,
             };
-            let flat_live_context = !already_bound
-                && !plain_input
-                && processor_index.is_none()
-                && request.is_none()
-                && self
-                    .nodes
-                    .iter()
-                    .any(|node| matches!(node, TokenTree::Variable(_) | TokenTree::Filter(_)))
-                && context.as_ref().is_some_and(|input| {
-                    input.get_type().as_any().is(context_class)
-                        && input
-                            .getattr("dicts")
-                            .and_then(|dicts| dicts.cast_into::<PyList>().map_err(Into::into))
-                            .is_ok_and(|dicts| {
-                                dicts.iter().any(|dict| {
-                                    dict.cast::<PyDict>().is_ok_and(|dict| {
-                                        dict.len() >= 64 && dict.len() / 8 >= self.nodes.len()
-                                    })
-                                })
-                            })
-                })
-                && self
-                    .nodes
-                    .iter()
-                    .all(|node| !matches!(node, TokenTree::Tag(_)));
-            // Opaque callbacks and native nodes can both read a caller-owned
-            // Context directly. No flatten/import/writeback is needed here.
             if is_django_context
-                && (self.has_python_callbacks || flat_live_context)
                 && processor_index.is_none()
                 && request.is_none()
+                && let Some(input) = &context
+                // Subclasses overriding flatten() rely on the snapshot bridge.
+                && (self.has_python_callbacks
+                    || (!already_bound
+                        && plain_input.is_none()
+                        && (input.get_type().is(context_class)
+                            || input.get_type().getattr(intern!(py, "flatten"))?
+                                .is(&context_class.getattr(intern!(py, "flatten"))?))))
             {
-                let input = context.as_ref().expect("Django context checked");
                 let scope = py
                     .import("django_rusty_templates.compiler")?
                     .getattr("begin_render")?
@@ -3278,10 +3253,11 @@ pub mod django_rusty_templates {
                                 base_context.extend(dict?.extract::<HashMap<String, Py<PyAny>>>()?);
                             }
                         }
-                    } else if let Some(dict) = plain_context_dict(py, context, context_class)? {
+                    } else if let Some(dict) = plain_input {
                         // Read the caller's dict lazily, as for a dict input.
                         source = Some(dict);
                     } else {
+                        crate::fallbacks::record("context", "flatten");
                         base_context.extend(context.call_method0("flatten")?.extract::<HashMap<
                             String,
                             Py<PyAny>,
