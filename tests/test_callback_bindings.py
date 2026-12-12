@@ -24,9 +24,8 @@ def test_callback_preserves_object_identity_without_equality(debug):
         return ""
 
     context["callback"] = callback
-    Engine(debug=debug).from_string(
-        "{% for i in items %}{{ callback }}{% endfor %}"
-    ).render(context)
+    source = "{% for i in items %}{{ callback }}{{ i }}{% endfor %}"
+    assert Engine(debug=debug).from_string(source).render(context) == "12"
     assert seen[0] is original
     assert seen[1] is replacement
     assert context["value"] is original

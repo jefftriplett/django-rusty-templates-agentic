@@ -20,9 +20,11 @@ def test_firstof_context_assignment(engine_class, value, expected):
 @pytest.mark.parametrize("engine_class", [Engine, DjangoEngine])
 def test_scoped_assignments_do_not_leak(engine_class):
     context = Context({"value": "yes"})
-    engine_class().from_string(
-        "{% with local=value %}{% firstof local as result %}{% endwith %}"
-    ).render(context)
+    source = (
+        "{% with local=value %}{% firstof local as result %}{{ result }}{% endwith %}"
+        "|{{ local }}|{{ result }}"
+    )
+    assert engine_class().from_string(source).render(context) == "yes||"
     assert "result" not in context
     assert "local" not in context
 

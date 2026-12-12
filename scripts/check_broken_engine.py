@@ -108,10 +108,21 @@ def run_pytest(mode, pytest_args):
         )
         summary = completed.stdout.strip().splitlines()[-1:] or ["(no output)"]
         print(f"==> {mode}: {' '.join(command[2:])}\n    {summary[0]}", flush=True)
+        # Deliberate engine failures normally give pytest exit code 1.
+        # Session finish can also write results after collection or usage
+        # errors, so a results file alone does not prove the tests ran.
+        if completed.returncode not in (0, 1):
+            print(completed.stdout[-4000:], completed.stderr[-4000:], sep="")
+            raise SystemExit(
+                f"{mode}: pytest exited with status {completed.returncode}"
+            )
         if not results_path.exists():
             print(completed.stdout[-4000:], completed.stderr[-4000:], sep="\n")
             raise SystemExit(f"{mode}: pytest did not record results")
-        return json.loads(results_path.read_text())
+        results = json.loads(results_path.read_text())
+        if not results:
+            raise SystemExit(f"{mode}: pytest did not run any test bodies")
+        return results
 
 
 def main():

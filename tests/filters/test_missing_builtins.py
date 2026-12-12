@@ -845,7 +845,8 @@ def test_truncation_text_is_cached_for_the_render(monkeypatch):
     source = "{% for value in values %}{{ value|truncatechars:3 }}{% endfor %}"
     context = {"values": ["abcdefghij", "héllo wörld"] * 10}
     with translation.override("en"):
-        engines["rusty"].from_string(source).render(context)
+        output = engines["rusty"].from_string(source).render(context)
+    assert output == "ab…hé…" * 10
     assert len(calls) == 1
 
 
@@ -2907,11 +2908,12 @@ def test_urlize_warns_like_django(settings):
         template = engines[name].from_string("{{ value|urlize }}")
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            template.render({"value": "www.example.com and plain words."})
+            output = template.render({"value": "www.example.com and plain words."})
+        result = output, [(w.category, str(w.message)) for w in caught]
         if name == "django":
-            expected = [(w.category, str(w.message)) for w in caught]
+            expected = result
         else:
-            assert [(w.category, str(w.message)) for w in caught] == expected
+            assert result == expected
 
 
 @pytest.mark.parametrize(

@@ -1,6 +1,10 @@
+import json
+import subprocess
+from pathlib import Path
+
 import pytest
 
-from scripts.check_broken_engine import load_allowlist, survivors
+from scripts.check_broken_engine import load_allowlist, run_pytest, survivors
 
 
 def result(passed=True, rendered=0, django=0):
@@ -42,3 +46,30 @@ def test_allowlist_parsing(tmp_path):
     path.write_text("render a::b\n")
     with pytest.raises(SystemExit, match="allow.txt:1"):
         load_allowlist(path)
+
+
+@pytest.mark.parametrize(
+    "status,records,expected_error",
+    [
+        (0, {}, "did not run any test bodies"),
+        (1, {}, "did not run any test bodies"),
+        (2, {"partial": result(passed=False)}, "exited with status 2"),
+        (4, {}, "exited with status 4"),
+        (5, {}, "exited with status 5"),
+        (1, {"detected": result(passed=False)}, None),
+        (0, {"reference": result()}, None),
+    ],
+)
+def test_audit_rejects_incomplete_pytest_runs(
+    monkeypatch, status, records, expected_error
+):
+    def fake_run(command, *, env, **kwargs):
+        Path(env["BROKEN_ENGINE_RESULTS"]).write_text(json.dumps(records))
+        return subprocess.CompletedProcess(command, status, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    if expected_error:
+        with pytest.raises(SystemExit, match=expected_error):
+            run_pytest("output", [])
+    else:
+        assert run_pytest("output", []) == records
