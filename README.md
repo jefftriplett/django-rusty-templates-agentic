@@ -101,7 +101,7 @@ TEMPLATES = [
 
 * **Built-in tags.** All of Django's built-in tags (`defaulttags` and `loader_tags`), including `querystring`, `partialdef` and `partial` on the Django versions that have them.
 * **Built-in filters.** All 57 of Django's built-in filters.
-* **Stock libraries.** The tags from `{% load i18n %}`, `{% load l10n %}`, `{% load tz %}`, `{% load static %}` and `{% load cache %}`, and the filters from `{% load l10n %}` (`localize`, `unlocalize`), `{% load tz %}` (`localtime`, `utc`, `timezone`), `{% load i18n %}` (`language_name`, `language_name_local`, `language_name_translated`, `language_bidi`) and all of `{% load humanize %}` (`intcomma`, `intword`, `ordinal`, `apnumber`, `naturalday`, `naturaltime`). A library that registers its own filters under these names keeps them.
+* **Stock libraries.** The tags from `{% load i18n %}`, `{% load l10n %}`, `{% load tz %}`, `{% load static %}` and `{% load cache %}`, and the filters from `{% load l10n %}` (`localize`, `unlocalize`), `{% load tz %}` (`localtime`, `utc`, `timezone`), `{% load i18n %}` (`language_name`, `language_name_local`, `language_name_translated`, `language_bidi`) and all of `{% load humanize %}` (`intcomma`, `intword`, `ordinal`, `apnumber`, `naturalday`, `naturaltime`). The admin URL filters `admin_urlname` and `admin_urlquote` handle common model names and primary keys in Rust. A library that registers its own filters under these names keeps them.
 * **Admin and flatpages tags.** The admin's inclusion tags (`submit_row`, `result_list`, `pagination`, `admin_actions`, the object tools and the rest), `get_admin_log` and `get_flatpages` compile natively, so the admin's change form, change list and index pages no longer fall back to Django's parser. Their functions and queries still run in Python, with the live context.
 
 Checked against Django 5.2 and the development version with `engine.explain_template()`; see [Inspecting templates](#inspecting-templates).
@@ -274,6 +274,8 @@ with capture_fallbacks() as report:
 print(report["dispatch"]["filter"])  # 2 filter evaluations
 print(report["filter"]["title"])     # 1 call to Django's title filter
 ```
+
+Run `uv run python scripts/profile_admin_render.py` to profile the admin index, user list and change form with 50 synthetic users in an in-memory database. It reports Python helper calls, handoffs and database queries during template rendering. Django still handles permissions, ORM access, URL resolution and preserving query parameters.
 
 Only observed counters appear. Each scope counts nested work on its own
 thread, including renders from other engines. Keep the scope on one thread

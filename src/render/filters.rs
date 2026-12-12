@@ -112,6 +112,7 @@ impl ResolveFilter for FilterType {
     ) -> ResolveResult<'t, 'py> {
         crate::fallbacks::record("dispatch", "filter");
         match self {
+            Self::AdminUrl(filter) => python::admin_url(filter, variable, py, template, context),
             Self::Add(filter) => filter.resolve(variable, py, template, context),
             Self::AddSlashes(filter) => filter.resolve(variable, py, template, context),
             Self::Capfirst(filter) => filter.resolve(variable, py, template, context),

@@ -9,6 +9,7 @@ use dtl_lexer::types::At;
 pub enum FilterType {
     Add(AddFilter),
     AddSlashes(AddSlashesFilter),
+    AdminUrl(DjangoFilter),
     Capfirst(CapfirstFilter),
     Center(CenterFilter),
     Cut(CutFilter),

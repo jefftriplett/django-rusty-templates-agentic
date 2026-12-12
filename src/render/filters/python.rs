@@ -190,6 +190,59 @@ fn call_django_filter<'t, 'py>(
     Ok(Some(Content::Py(result)))
 }
 
+/// The two pure formatting filters in Django's `admin_urls` library. URL
+/// resolution and preservation of query parameters remain Django services.
+pub(super) fn admin_url<'t, 'py>(
+    filter: &DjangoFilter,
+    variable: Option<Content<'t, 'py>>,
+    py: Python<'py>,
+    template: TemplateString<'t>,
+    context: &mut Context,
+) -> ResolveResult<'t, 'py> {
+    const HEX: &[u8] = b"0123456789ABCDEF";
+    let argument = filter.resolve_argument(py, template, context)?;
+    let value = variable.unwrap_or_else(|| "".as_content());
+    let result = if filter.name == "admin_urlname" {
+        let opts = value.to_py(py);
+        // Evaluate both attributes before converting either to text, as
+        // Python does for the tuple passed to % formatting.
+        let app = opts.getattr(intern!(py, "app_label"))?;
+        let model = opts.getattr(intern!(py, "model_name"))?;
+        let action = argument
+            .value()
+            .map_or_else(|| py.None().into_bound(py), |arg| arg.to_py(py));
+        format!(
+            "admin:{}_{}_{}",
+            app.str()?.to_str()?,
+            model.str()?.to_str()?,
+            action.str()?.to_str()?
+        )
+    } else {
+        let object = value.to_py(py);
+        if object.is_exact_instance_of::<pyo3::types::PyInt>() {
+            return Ok(Some(Content::Py(object)));
+        }
+        if !object.is_exact_instance_of::<PyString>() && !super::is_exact_safe_string(&object)? {
+            return filter.call(Some(value), argument, py, context);
+        }
+        let text = object.cast::<PyString>().map_err(PyErr::from)?.to_str()?;
+        let mut output = String::with_capacity(text.len());
+        // django.contrib.admin.utils.QUOTE_MAP uses _XX, including for '_'.
+        for ch in text.chars() {
+            if ch.is_ascii() && b"\":/_#?;@&=+$,[]<>%\n\\".contains(&(ch as u8)) {
+                let byte = ch as usize;
+                output.push('_');
+                output.push(char::from(HEX[byte >> 4]));
+                output.push(char::from(HEX[byte & 15]));
+            } else {
+                output.push(ch);
+            }
+        }
+        output
+    };
+    Ok(Some(Content::Py(PyString::new(py, &result).into_any())))
+}
+
 impl ResolveFilter for DjangoFilter {
     fn resolve<'t, 'py>(
         &self,

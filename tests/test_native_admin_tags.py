@@ -304,3 +304,64 @@ def test_contrib_admin_pages_compile_natively():
     for name in ("change_form.html", "change_list.html", "index.html"):
         source = (admin / "admin" / name).read_text()
         assert rusty.explain_template(source, f"admin/{name}")["mode"] == "native"
+
+
+@pytest.mark.parametrize("autoescape", [True, False])
+@pytest.mark.parametrize("safe", [True, False])
+def test_admin_url_filters(autoescape, safe):
+    from django.utils.safestring import mark_safe
+    from django_rusty_templates import capture_fallbacks
+
+    libraries = {"admin_urls": "django.contrib.admin.templatetags.admin_urls"}
+    source = (
+        "{% load admin_urls %}{{ opts|admin_urlname:action }}|"
+        "{{ key|admin_urlquote }}|{{ number|admin_urlquote }}"
+    )
+    key = "".join(map(chr, range(128))) + "東京"
+    data = {
+        "opts": SimpleNamespace(app_label="a&b", model_name="m<x>"),
+        "action": "a'b",
+        "key": mark_safe(key) if safe else key,
+        "number": 123,
+    }
+
+    def render(engine):
+        return (
+            engine(libraries=libraries)
+            .from_string(source)
+            .render(Context(data, autoescape=autoescape))
+        )
+
+    expected = render(DjangoEngine)
+    with capture_fallbacks() as report:
+        assert render(Engine) == expected
+    assert report == {"dispatch": {"filter": 3}}
+
+
+def test_custom_admin_url_filter_and_string_translation(monkeypatch):
+    from django.template import Library
+
+    class Key(str):
+        def translate(self, table):
+            return "translated <key>"
+
+    module = ModuleType("custom_admin_urls")
+    module.register = Library()
+
+    @module.register.filter
+    def admin_urlname(value, action):
+        return f"custom {action}"
+
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    libraries = {
+        "admin_urls": "django.contrib.admin.templatetags.admin_urls",
+        "custom": module.__name__,
+    }
+    source = "{% load admin_urls custom %}{{ key|admin_urlname:'x' }}|{{ key|admin_urlquote }}"
+    for engine in (DjangoEngine, Engine):
+        actual = (
+            engine(libraries=libraries)
+            .from_string(source)
+            .render(Context({"key": Key("x")}))
+        )
+        assert actual == "custom x|translated &lt;key&gt;"
