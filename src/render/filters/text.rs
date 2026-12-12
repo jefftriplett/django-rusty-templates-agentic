@@ -1421,12 +1421,8 @@ fn title_unicode(text: &str) -> Option<String> {
     // Only the three sigma forms lowercase to σ or ς. Take them in order
     // from the whole string so Rust handles Final_Sigma across case-ignorable
     // punctuation and combining marks. Word initials still use titlecase.
-    let lowercase = text.contains('Σ').then(|| text.to_lowercase());
-    let mut sigmas = lowercase
-        .as_deref()
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| matches!(c, 'σ' | 'ς'));
+    let lowercase = std::cell::OnceCell::new();
+    let mut sigmas = None;
     let mut previous_cased = false;
     for character in text.chars() {
         if character.is_ascii() {
@@ -1459,8 +1455,15 @@ fn title_unicode(text: &str) -> Option<String> {
         {
             return None;
         }
-        if lowercase.is_some() && matches!(character, 'Σ' | 'σ' | 'ς') {
-            let lower = sigmas.next()?;
+        if matches!(character, 'Σ' | 'σ' | 'ς') {
+            let lower = sigmas
+                .get_or_insert_with(|| {
+                    lowercase
+                        .get_or_init(|| text.to_lowercase())
+                        .chars()
+                        .filter(|c| matches!(c, 'σ' | 'ς'))
+                })
+                .next()?;
             title.push(if previous_cased { lower } else { 'Σ' });
         } else if !cased {
             title.push(character);
