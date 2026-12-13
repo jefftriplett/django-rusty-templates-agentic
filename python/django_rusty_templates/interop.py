@@ -37,6 +37,7 @@ from django.template.defaulttags import (
     WithNode,
     do_for,
     do_if,
+    load,
 )
 from django.templatetags.i18n import BlockTranslateNode, TranslateNode
 from django.templatetags.static import StaticNode
@@ -443,6 +444,16 @@ class NativeParser(Parser):
                         for name in node.child_nodelists:
                             for child in getattr(node, name):
                                 collect(child)
+                        return
+                    # A leading stock load is already part of the prefix
+                    # compiled by Rust for the region. Probing the same
+                    # library in a separate template adds no coverage.
+                    if (
+                        kind is LoadNode
+                        and self.starts[node.token] == 0
+                        and node.token.contents.startswith("load ")
+                        and self.tags.get("load") is load
+                    ):
                         return
                     node_start = self.starts[node.token]
                     node_end = node._native_end
