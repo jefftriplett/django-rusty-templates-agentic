@@ -152,5 +152,7 @@ def test_service_formatting_and_signal_exports():
 
 def test_debug_tag_records_django_render_even_when_debug_is_off():
     with override_settings(DEBUG=False), capture_fallbacks() as report:
-        assert Engine().from_string("before{% debug %}after").render({}) == "beforeafter"
+        assert (
+            Engine().from_string("before{% debug %}after").render({}) == "beforeafter"
+        )
     assert report == {"tag": {"debug": 1}}

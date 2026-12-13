@@ -1991,7 +1991,26 @@ fn is_utf8(encoding: &Bound<'_, PyAny>) -> bool {
         .is_ok_and(|name| matches!(name.to_ascii_lowercase().as_str(), "utf-8" | "utf8"))
 }
 
-/// Encode exact dictionaries and QueryDicts. A custom mapping or iterable
+fn query_values(value: &Bound<'_, PyAny>, modern: bool) -> PyResult<Option<Vec<String>>> {
+    let mut values = Vec::new();
+    for item in value.try_iter()? {
+        let item = item?;
+        if item.is_none() && modern {
+            continue;
+        }
+        let item = if item.is_none() {
+            "None".to_string()
+        } else if let Some(item) = query_value(&item)? {
+            item
+        } else {
+            return Ok(None);
+        };
+        values.push(item);
+    }
+    Ok(Some(values))
+}
+
+/// Encode exact dictionaries and `QueryDict` instances. A custom mapping or iterable
 /// must reach Django before any user-defined iteration takes place.
 fn native_querystring<'py>(
     py: Python<'py>,
@@ -2036,24 +2055,6 @@ fn native_querystring<'py>(
             params.push((key, values));
         }
     };
-    let list = |value: &Bound<'_, PyAny>| -> PyResult<Option<Vec<String>>> {
-        let mut values = Vec::new();
-        for item in value.try_iter()? {
-            let item = item?;
-            if item.is_none() && modern {
-                continue;
-            }
-            let item = if item.is_none() {
-                "None".to_string()
-            } else if let Some(item) = query_value(&item)? {
-                item
-            } else {
-                return Ok(None);
-            };
-            values.push(item);
-        }
-        Ok(Some(values))
-    };
     let mut params: Vec<(String, Vec<String>)> = Vec::new();
     // Django 5.2 copies one QueryDict. Django 6+ merges mappings from
     // left to right, then applies keyword changes. Keep insertion order.
@@ -2081,7 +2082,7 @@ fn native_querystring<'py>(
             } else if value.is_exact_instance_of::<PyList>()
                 || value.is_exact_instance_of::<PyTuple>()
             {
-                let Some(values) = list(&value)? else {
+                let Some(values) = query_values(&value, modern)? else {
                     return Ok(None);
                 };
                 set(&mut params, key, values);

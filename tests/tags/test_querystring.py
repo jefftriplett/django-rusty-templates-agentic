@@ -126,13 +126,20 @@ def test_querystring_other_values_use_django(value):
 def test_positional_querydict_stays_native(autoescape):
     from django_rusty_templates import capture_fallbacks
 
-    source = "{% querystring q drop=None page=2 %}|{% querystring q as link %}{{ link }}"
+    source = (
+        "{% querystring q drop=None page=2 %}|{% querystring q as link %}{{ link }}"
+    )
     q = QueryDict("x=1&x=two+words&drop=1&name=%C3%A9")
     before = list(q.lists())
     data = {"q": q}
-    expected = DjangoEngine().from_string(source).render(Context(data, autoescape=autoescape))
+    expected = (
+        DjangoEngine().from_string(source).render(Context(data, autoescape=autoescape))
+    )
     with capture_fallbacks() as report:
-        assert Engine().from_string(source).render(Context(data, autoescape=autoescape)) == expected
+        assert (
+            Engine().from_string(source).render(Context(data, autoescape=autoescape))
+            == expected
+        )
     assert list(q.lists()) == before
     assert "tag" not in report
 
@@ -142,8 +149,16 @@ def test_multiple_querystring_mappings_preserve_order_and_empty_values():
     from django_rusty_templates import capture_fallbacks
 
     source = "{% querystring first second third x=4 %}"
-    data = {"first": QueryDict("a=1&b=2&b=3"), "second": {"a": None, "b": [None, "ü"], "c": []}, "third": {"a": 3}}
+    data = {
+        "first": QueryDict("a=1&b=2&b=3"),
+        "second": {"a": None, "b": [None, "ü"], "c": []},
+        "third": {"a": 3},
+    }
     expected = DjangoEngine().from_string(source).render(Context(data))
     with capture_fallbacks() as report:
-        assert Engine().from_string(source).render(Context(data)) == expected == "?b=%C3%BC&amp;a=3&amp;x=4"
+        assert (
+            Engine().from_string(source).render(Context(data))
+            == expected
+            == "?b=%C3%BC&amp;a=3&amp;x=4"
+        )
     assert "tag" not in report
