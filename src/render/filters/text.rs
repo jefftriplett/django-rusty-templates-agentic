@@ -461,24 +461,31 @@ impl ResolveFilter for Phone2numericFilter {
         template: TemplateString<'t>,
         context: &mut Context,
     ) -> ResolveResult<'t, 'py> {
-        // Python's `str.lower()` differs from Rust's for some non-ASCII
-        // characters, so only ASCII text is converted here.
-        if let Some(text) = Text::from_variable(variable.as_ref(), py)?
-            && text.as_str().is_ascii()
-        {
-            let numeric = text
-                .as_str()
-                .bytes()
-                .map(|byte| match byte.to_ascii_lowercase() {
-                    b'a'..=b'c' => '2',
-                    b'd'..=b'f' => '3',
-                    b'g'..=b'i' => '4',
-                    b'j'..=b'l' => '5',
-                    b'm'..=b'o' => '6',
-                    b'p'..=b's' => '7',
-                    b't'..=b'v' => '8',
-                    b'w'..=b'z' => '9',
-                    other => char::from(other),
+        if let Some(text) = Text::from_variable(variable.as_ref(), py)? {
+            // Keep contextual lowercasing (e.g. final sigma) intact. Limit
+            // Unicode handling to ranges with stable mappings across versions.
+            let input = text.as_str();
+            let lower;
+            let phone = if input.is_ascii() {
+                input
+            } else if input.chars().all(|c| c <= '\u{052f}') {
+                lower = input.to_lowercase();
+                &lower
+            } else {
+                return self.django.resolve(variable, py, template, context);
+            };
+            let numeric = phone
+                .chars()
+                .map(|ch| match ch.to_ascii_lowercase() {
+                    'a'..='c' => '2',
+                    'd'..='f' => '3',
+                    'g'..='i' => '4',
+                    'j'..='l' => '5',
+                    'm'..='o' => '6',
+                    'p'..='s' => '7',
+                    't'..='v' => '8',
+                    'w'..='z' => '9',
+                    other => other,
                 })
                 .collect();
             return Ok(Some(text.into_content(numeric, context)));

@@ -2963,3 +2963,15 @@ def test_urlize_replaced_builtin(monkeypatch, name):
     source = "{{ value|" + name + (":5" if name == "urlizetrunc" else "") + " }}"
     django, rusty = render_both(source, {"value": "http://a.com"})
     assert rusty == django == "replacement"
+
+
+@pytest.mark.parametrize(
+    "value", ["1-Café", "İ-ABC", "ΟΣ", "ДОМ-FLOWERS", mark_safe("<É>")]
+)
+def test_unicode_phone2numeric_stays_native(value):
+    from django_rusty_templates import capture_fallbacks
+
+    with capture_fallbacks() as report:
+        django, rusty = render_both("{{ value|phone2numeric }}", {"value": value})
+    assert isinstance(django, str) and rusty == django
+    assert "filter" not in report

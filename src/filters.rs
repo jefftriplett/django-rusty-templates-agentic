@@ -365,7 +365,7 @@ pub struct GetDigitFilter {
     pub django: DjangoFilter,
 }
 
-/// Django's `phone2numeric`, computed natively for ASCII strings. Other
+/// Django's `phone2numeric`, computed natively for ASCII and selected Unicode strings. Other
 /// inputs call Django's filter.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Phone2numericFilter {
