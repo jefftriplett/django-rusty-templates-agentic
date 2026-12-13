@@ -41,7 +41,6 @@ use dtl_lexer::types::TemplateString;
 const HUMANIZE: &str = "django.contrib.humanize.templatetags.humanize";
 
 static HUMANIZE_MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
-static DATETIME: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static DECIMAL: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static UTC: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static PGETTEXT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -421,6 +420,28 @@ fn intcomma_number(
     })
 }
 
+/// Django's nonlocalized intcomma groups only the optional signed
+/// decimal prefix and preserves the suffix, including trailing zeros.
+fn comma_prefix(input: &str) -> Option<String> {
+    if !input.is_ascii() {
+        return None;
+    }
+    let digits = input.strip_prefix('-').unwrap_or(input);
+    let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+    let mut result = String::with_capacity(input.len() + len / 3);
+    if digits != input {
+        result.push('-');
+    }
+    for (index, digit) in digits[..len].chars().enumerate() {
+        if index != 0 && (len - index).is_multiple_of(3) {
+            result.push(',');
+        }
+        result.push(digit);
+    }
+    result.push_str(&digits[len..]);
+    Some(result)
+}
+
 fn intcomma<'t, 'py>(
     value: &Content<'t, 'py>,
     series: (u8, u8),
@@ -526,10 +547,13 @@ fn naturaltime<'t, 'py>(
     let module = HUMANIZE_MODULE
         .get_or_try_init(py, || py.import(HUMANIZE).map(Bound::unbind))?
         .bind(py);
-    // Tests and tools such as freezegun replace the module's `datetime`;
-    // leave those to Django, which reads it on every call.
-    let datetime = DATETIME.import(py, "datetime", "datetime")?;
-    if !module.getattr(intern!(py, "datetime"))?.is(datetime) {
+    // Use the same clock as Django, including datetime subclasses used
+    // by clock-freezing tools. Arbitrary replacement objects stay in Python.
+    let datetime = module.getattr(intern!(py, "datetime"))?;
+    if !datetime
+        .cast::<PyType>()
+        .is_ok_and(|ty| ty.is_subclass_of::<PyDateTime>().unwrap_or(false))
+    {
         return Ok(None);
     }
     let datetime_value = value.cast::<PyDateTime>()?;
@@ -694,10 +718,13 @@ fn naturalday<'t, 'py>(
         return Ok(None);
     }
     let module = humanize_module(py)?;
-    // Tests and tools such as freezegun replace the module's `datetime`;
-    // leave those to Django, which reads it on every call.
-    let datetime = DATETIME.import(py, "datetime", "datetime")?;
-    if !module.getattr(intern!(py, "datetime"))?.is(datetime) {
+    // Use the same clock as Django, including datetime subclasses used
+    // by clock-freezing tools. Arbitrary replacement objects stay in Python.
+    let datetime = module.getattr(intern!(py, "datetime"))?;
+    if !datetime
+        .cast::<PyType>()
+        .is_ok_and(|ty| ty.is_subclass_of::<PyDateTime>().unwrap_or(false))
+    {
         return Ok(None);
     }
     // `expects_localtime=True`.
@@ -785,8 +812,33 @@ impl ResolveFilter for HumanizeFilter {
                 (_, _, None) => "".as_content(),
             }));
         }
+        if self.kind == HumanizeKind::Intcomma && self.django.argument.is_some() {
+            let argument = self.django.resolve_argument(py, template, context)?;
+            if supported(series)
+                && let (Some(value), Some(flag)) = (&variable, argument.value())
+                && let Ok(localize) = flag.to_py(py).extract::<bool>()
+            {
+                if localize {
+                    if let Some(formatted) = intcomma(value, series, py, context)? {
+                        return Ok(Some(formatted));
+                    }
+                } else {
+                    let input = match value {
+                        Content::Int(n) => Some(Cow::Owned(n.to_string())),
+                        Content::Py(n) if n.is_exact_instance_of::<PyInt>() => {
+                            Some(Cow::Owned(n.str()?.to_str()?.to_owned()))
+                        }
+                        _ => string_value(value)?,
+                    };
+                    if let Some(formatted) = input.and_then(|s| comma_prefix(&s)) {
+                        return Ok(Some(text(formatted, is_safe_input(value, py)?)));
+                    }
+                }
+            }
+            return self.django.call(variable, argument, py, context);
+        }
         if self.kind == HumanizeKind::Naturalday {
-            // The only one with an argument: resolve it once for both paths.
+            // Resolve the optional date format once for both paths.
             let argument = self.django.resolve_argument(py, template, context)?;
             if let Some(value) = &variable
                 && supported(series)

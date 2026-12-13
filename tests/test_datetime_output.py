@@ -122,3 +122,18 @@ def test_localization_switches_in_native_date_loop(use_tz, autoescape):
         with capture_fallbacks() as report:
             assert render(Engine) == expected
     assert "format" not in report
+
+
+@pytest.mark.parametrize("spec", ["Y-m-d", "m", "H:i", "P:e:O:T:Z", "u", "s"])
+def test_missing_date_fields_without_django_retry(spec):
+    from django_rusty_templates import capture_fallbacks
+
+    source = "{{ invalid|date:spec }}"
+    data = {"invalid": "not a date", "spec": spec}
+    if spec[0] in "HPus":
+        source += "{{ invalid|time:spec }}{{ today|time:spec }}"
+        data["today"] = datetime.date(2025, 12, 1)
+    expected = DjangoEngine().from_string(source).render(Context(data))
+    with capture_fallbacks() as report:
+        assert Engine().from_string(source).render(data) == expected == ""
+    assert "filter" not in report and "helper" not in report

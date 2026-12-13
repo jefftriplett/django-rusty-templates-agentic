@@ -1124,7 +1124,25 @@ pub fn format_localtime<'t, 'py>(
     context: &mut Context,
 ) -> PyResult<Content<'t, 'py>> {
     let py = django_filter.py();
-    if let Some(format_name) = format_name(format.as_ref(), formatter)?
+    let name = format_name(format.as_ref(), formatter)?;
+    // Django retries a failed format using the raw argument. A literal
+    // beginning with a missing field fails identically on both attempts.
+    // Keep custom objects, escaped literals and settings keys on their
+    // normal paths. DateFormat propagates TypeError for dates with times.
+    if let Some(first) = name.as_deref().and_then(|name| name.chars().next())
+        && ((value.is_exact_instance_of::<PyString>()
+            && ("aAfgGhHiPsu".contains(first)
+                || (formatter == Formatter::Date && "YymndjFM".contains(first))))
+            || (formatter == Formatter::Time
+                && value.is_exact_instance_of::<PyDate>()
+                && "aAfgGhHiPsu".contains(first)))
+        && !name
+            .as_deref()
+            .is_some_and(|name| name.ends_with("_FORMAT"))
+    {
+        return Ok("".as_content());
+    }
+    if let Some(format_name) = name
         && let Some(formatted) =
             context
                 .date_cache
