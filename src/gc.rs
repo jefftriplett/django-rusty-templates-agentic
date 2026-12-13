@@ -498,7 +498,7 @@ impl Trace for StockNode {
                 setting: _,
                 target: _,
             } => {}
-            Self::Node(node) => node.trace(visit)?,
+            Self::Node(_, node) => node.trace(visit)?,
             Self::Flag {
                 nodes,
                 kind: _,

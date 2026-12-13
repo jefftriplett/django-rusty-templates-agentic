@@ -16,7 +16,7 @@ from django.contrib.admin.templatetags import admin_list
 from django.template import Context, Engine as DjangoEngine, TemplateSyntaxError
 from django.test import override_settings
 
-from django_rusty_templates import Engine
+from django_rusty_templates import Engine, capture_fallbacks
 
 LIBRARIES = {
     "admin_list": "django.contrib.admin.templatetags.admin_list",
@@ -211,8 +211,11 @@ def test_get_admin_log(arguments, expected):
         "{% for entry in log %}{{ entry }},{% endfor %}"
     )
     context = {"log_entries": entries, "user": SimpleNamespace(pk=1)}
-    rusty, django_output = render_both(source, context)
+    with capture_fallbacks() as report:
+        rusty, django_output = render_both(source, context)
     assert rusty == django_output == expected
+    assert report["tag"] == {"get_admin_log": 1}
+    assert report["token_compiler"]["get_admin_log"] >= 1
 
 
 @pytest.mark.parametrize(
@@ -277,13 +280,15 @@ def test_get_flatpages(flatpages, arguments, expected):
     )
     context = {"prefix": "/p/", "user": SimpleNamespace(is_authenticated=True)}
     outputs = []
-    with override_settings(SITE_ID=7):
+    with override_settings(SITE_ID=7), capture_fallbacks() as report:
         for engine_class in (Engine, DjangoEngine):
             engine = engine_class(libraries=flatpages)
             if engine_class is Engine:
                 assert engine.explain_template(source)["mode"] == "native"
             outputs.append(engine.from_string(source).render(Context(context)))
     assert outputs[0] == outputs[1] == expected
+    assert report["tag"] == {"get_flatpages": 1}
+    assert report["token_compiler"]["get_flatpages"] >= 1
 
 
 @pytest.mark.skipif(
@@ -316,7 +321,6 @@ def test_contrib_admin_pages_compile_natively():
 @pytest.mark.parametrize("safe", [True, False])
 def test_admin_url_filters(autoescape, safe):
     from django.utils.safestring import mark_safe
-    from django_rusty_templates import capture_fallbacks
 
     libraries = {"admin_urls": "django.contrib.admin.templatetags.admin_urls"}
     source = (

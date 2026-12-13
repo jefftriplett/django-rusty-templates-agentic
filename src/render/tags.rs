@@ -891,6 +891,7 @@ impl Render for Tag {
                         }
                     } else if !target.is_none() {
                         let python_context = context.django_context(py)?;
+                        crate::fallbacks::record("helper", "regroup.expression");
                         let expression = group
                             .expression
                             .get_or_try_init(py, || {
@@ -1022,6 +1023,7 @@ impl Render for Tag {
                         ctx
                     }
                 };
+                crate::fallbacks::record("tag", "debug");
                 Cow::Owned(
                     DEBUG_NODE
                         .import(py, "django.template.defaulttags", "DebugNode")?

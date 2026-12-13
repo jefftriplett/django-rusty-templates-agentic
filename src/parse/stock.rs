@@ -28,7 +28,7 @@ pub(super) enum StockCompiler {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum StockNode {
-    Node(super::PythonNode),
+    Node(&'static str, super::PythonNode),
     Static {
         path: TagElement,
         target: Option<String>,
@@ -437,12 +437,13 @@ impl Parser<'_, '_> {
                     .unwrap_or(source)
                     .trim();
                 let compiler = self.py.import(module)?.getattr(name)?;
+                crate::fallbacks::record("token_compiler", name);
                 let node = self
                     .py
                     .import("django_rusty_templates.stock")?
                     .getattr("compile_token_node")?
                     .call1((compiler, contents))?;
-                StockNode::Node(super::PythonNode(crate::gc::Gc::new(node.unbind())))
+                StockNode::Node(name, super::PythonNode(crate::gc::Gc::new(node.unbind())))
             }
             StockCompiler::Static => {
                 let Some(path) = args.first() else {
