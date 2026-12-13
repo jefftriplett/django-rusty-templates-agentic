@@ -422,7 +422,11 @@ impl<'py> Parser<'_, 'py> {
                     },
                     self.warning_origin.as_deref(),
                     self.origin,
-                    self.loader.as_ref(),
+                    self.compile_origin.resolve(
+                        &self.engine,
+                        self.warning_origin.as_deref(),
+                        self.origin,
+                    ),
                 ))?;
             for span in &self.compiler_loads {
                 parser.call_method1("load", (self.template.content(*span),))?;
@@ -445,6 +449,7 @@ impl<'py> Parser<'_, 'py> {
             .collect();
         let floor = std::mem::replace(&mut self.block_floor, self.block_stack.len());
         let nontext = self.nontext;
+        crate::fallbacks::record("parser", "custom_compiler");
         let compiled = self.with_active(|| {
             parser.call_method1("compile", (at.0, compiler, at.0 + at.1, enclosing, nontext))
         });

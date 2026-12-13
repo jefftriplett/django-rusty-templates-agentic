@@ -24,8 +24,8 @@ mod truncate;
 
 pub use date::DATE_FILTER;
 pub(crate) use number::{
-    DecimalNumber, Rounded, Sign, decimal_text, floatformat, number_format, python_float_repr,
-    python_float_str,
+    DecimalNumber, MAX_DECIMAL_SIZE, Rounded, Sign, decimal_text, fixed_point, floatformat,
+    number_format, python_float_repr, python_float_str,
 };
 pub use number::{FileSizeStrings, FloatNumberFormats, NumberOptions};
 pub(crate) use shared::{Blank, is_exact_safe_string};
@@ -110,7 +110,9 @@ impl ResolveFilter for FilterType {
         template: TemplateString<'t>,
         context: &mut Context,
     ) -> ResolveResult<'t, 'py> {
+        crate::fallbacks::record("dispatch", "filter");
         match self {
+            Self::AdminUrl(filter) => python::admin_url(filter, variable, py, template, context),
             Self::Add(filter) => filter.resolve(variable, py, template, context),
             Self::AddSlashes(filter) => filter.resolve(variable, py, template, context),
             Self::Capfirst(filter) => filter.resolve(variable, py, template, context),

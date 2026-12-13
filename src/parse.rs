@@ -17,6 +17,7 @@ pub use nodes::{
 };
 pub use stock::StockNode;
 use tags::TagContext;
+pub use tags::callback_free;
 
 use builtin_filter::BuiltinFilter;
 
@@ -332,7 +333,7 @@ pub struct Parser<'t, 'py> {
     /// Whether the node list being parsed has a non-text node.
     pub(crate) nontext: bool,
     /// The loader that found this template, for `parser.origin.loader`.
-    pub loader: Option<Py<PyAny>>,
+    pub(crate) compile_origin: crate::template::django_rusty_templates::CompileOrigin<'t>,
 }
 
 impl<'t, 'py> Parser<'t, 'py> {
@@ -375,7 +376,7 @@ impl<'t, 'py> Parser<'t, 'py> {
             block_floor: 0,
             last_block: None,
             nontext: false,
-            loader: None,
+            compile_origin: crate::template::django_rusty_templates::CompileOrigin::Unloaded,
         }
     }
 
@@ -419,7 +420,7 @@ impl<'t, 'py> Parser<'t, 'py> {
             block_floor: 0,
             last_block: None,
             nontext: false,
-            loader: None,
+            compile_origin: crate::template::django_rusty_templates::CompileOrigin::Unloaded,
         }
     }
 

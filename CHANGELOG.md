@@ -6,6 +6,26 @@ In a template with a custom node, loops that use `cycle`, `now`, `firstof`, `url
 
 The new `"isolated_tags": "auto"` engine option, off by default, tries every custom tag compiler as isolated and goes back to Django's parser when a compiler needs it. With it on, compiling the benchmark's mixed template takes 39 µs instead of 60 µs, against Django's 49 µs. ([#478](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/478))
 
+Use `capture_fallbacks()` to count calls from Rust to Python during compilation and rendering. Template file decoding and live context updates now follow Django more closely, and Rust handles integer keys in `dictsort` and `dictsortreversed` plus more Unicode characters in `title`. ([#490](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/490))
+
+Simple string substitutions and loops render faster in small contexts with extra layers added by `Context.push()`. ([#491](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/491))
+
+Rust now handles more Unicode titles, multilingual links, HTML truncation, localized numbers and dates, numeric filters, and admin URL formatting. Two new profiling scripts compare renders with Django and report Python calls during admin rendering. ([#492](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/492))
+
+Assignments inside `with` use a faster path when a Python callback needs a live Django context. ([#481](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/481))
+
+Variable lookups in native loop and `with` scopes use faster hashing for template names. ([#482](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/482))
+
+Custom template loaders can supply sources and skip origins, and custom compilers retain token edits and see the selected loader. ([#494](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/494))
+
+Per-render language caches reuse the active translation and respond to default language changes during rendering. ([#495](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/495))
+
+More mixed templates, includes, query strings and humanize filters run in Rust, and fallback reports now cover additional Django tags and compilers. ([#496](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/496))
+
+Rust handles fullwidth digits in `intcomma`, more Unicode text in `phone2numeric` and common non-string admin primary keys. ([#497](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/497))
+
+Mixed templates compile faster by skipping a redundant check of a leading stock `load` tag. ([#498](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/498))
+
 ## 2026.12.1
 
 A loaded library that registers a built-in tag name such as `now` or `url` now replaces the built-in, `{% lorem ... random %}` follows `random.seed()`, and `wordcount` splits on U+001C to U+001F, all as in Django. ([#463](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/463))

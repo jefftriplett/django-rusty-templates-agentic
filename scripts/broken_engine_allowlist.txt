@@ -2,14 +2,6 @@
 # Checked by scripts/check_broken_engine.py. Format: <mode> <fnmatch pattern>  # reason
 # Keep a reason on every line, and prefer fixing the test to adding it here.
 
-# output: Rusty rendered junk and the test still passed.
-output tests/filters/test_missing_builtins.py::test_truncation_text_is_cached_for_the_render  # counts gettext calls
-output tests/filters/test_missing_builtins.py::test_urlize_warns_like_django  # checks the warning, not the output
-output tests/tags/test_context_assignments.py::test_scoped_assignments_do_not_leak[[]Engine0[]]  # checks the context after rendering
-output tests/test_callback_bindings.py::test_callback_preserves_object_identity_without_equality[[]*[]]  # checks objects passed to callbacks
-output tests/test_lazy_context.py::test_caller_dict_is_not_changed_by_native_scopes  # checks the caller's dict
-output tests/test_template_signals.py::test_client_template_and_context_introspection[[]*RustyTemplates[]]  # checks template_rendered signal payloads
-
 # raise: never reaches the Rusty engine through Engine, PortableEngine or the backend.
 raise tests/test_autoreload.py::test_empty_template_directory_is_not_watched  # autoreload directory scan
 raise tests/test_benchmark_pairs.py::*  # tests scripts/benchmark_pairs.py

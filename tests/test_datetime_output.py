@@ -93,3 +93,47 @@ def test_format_settings(formats):
     with override_settings(USE_I18N=False, USE_TZ=True, **formats):
         django, rusty = render_both(source, values)
     assert rusty == django
+
+
+@pytest.mark.parametrize("use_tz", [True, False])
+@pytest.mark.parametrize("autoescape", [True, False])
+def test_localization_switches_in_native_date_loop(use_tz, autoescape):
+    from django_rusty_templates import capture_fallbacks
+
+    source = (
+        "{% load l10n %}{% for value in list %}{{ value }}|"
+        "{% localize off %}{{ value }}|{{ value|localize }}{% endlocalize %}|"
+        "{% localize on %}{{ value }}{% endlocalize %}|{{ value }};"
+        "{% endfor %}"
+    )
+    data = {"list": [VALUES[name] for name in ("date", "time", "aware", "folded")]}
+    with (
+        override_settings(
+            USE_I18N=True, TIME_ZONE="America/Chicago", DATE_FORMAT="Y<&>m"
+        ),
+        translation.override("de"),
+    ):
+
+        def render(engine):
+            context = Context(data, use_tz=use_tz, autoescape=autoescape)
+            return engine(libraries=LIBRARIES).from_string(source).render(context)
+
+        expected = render(DjangoEngine)
+        with capture_fallbacks() as report:
+            assert render(Engine) == expected
+    assert "format" not in report
+
+
+@pytest.mark.parametrize("spec", ["Y-m-d", "m", "H:i", "P:e:O:T:Z", "u", "s"])
+def test_missing_date_fields_without_django_retry(spec):
+    from django_rusty_templates import capture_fallbacks
+
+    source = "{{ invalid|date:spec }}"
+    data = {"invalid": "not a date", "spec": spec}
+    if spec[0] in "HPus":
+        source += "{{ invalid|time:spec }}{{ today|time:spec }}"
+        data["today"] = datetime.date(2025, 12, 1)
+    expected = DjangoEngine().from_string(source).render(Context(data))
+    with capture_fallbacks() as report:
+        assert Engine().from_string(source).render(data) == expected == ""
+    assert "filter" not in report and "helper" not in report

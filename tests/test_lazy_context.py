@@ -113,8 +113,11 @@ def test_lazy_context_matches_django(source):
 
 def test_caller_dict_is_not_changed_by_native_scopes():
     context = {"name": "caller", "items": [1, 2]}
-    source = "{% with name='w' %}{% endwith %}{% for name in items %}{% endfor %}"
-    Engine().from_string(source).render(context)
+    source = (
+        "{% with name='w' %}{{ name }}{% endwith %}|"
+        "{% for name in items %}{{ name }}{% endfor %}|{{ name }}"
+    )
+    assert Engine().from_string(source).render(context) == "w|12|caller"
     assert context == {"name": "caller", "items": [1, 2]}
 
 

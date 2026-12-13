@@ -11,7 +11,12 @@ from django.template.base import NodeList, Parser, Token, TokenType
 from django.template.defaulttags import load
 from django.template import Origin
 
-from .diagnostics import allows_multiline_tags, get_exception_info, make_lexer
+from .diagnostics import (
+    allows_multiline_tags,
+    annotate_syntax_error,
+    get_exception_info,
+    make_lexer,
+)
 
 
 class NativeBody(NodeList):
@@ -77,11 +82,16 @@ class NativeBody(NodeList):
 
 
 class CompilerParser(Parser):
-    def __init__(self, source, engine, filename=None, template_name=None, loader=None):
+    def __init__(self, source, engine, filename=None, template_name=None, native_origin=None):
         self.source = source
         self.engine = engine
         self.end = 0
-        self.origin = Origin(filename or "<unknown source>", template_name, loader)
+        if native_origin is not None:
+            from .loaders import LoaderOrigin, wrap_loader
+
+            self.origin = LoaderOrigin(native_origin, wrap_loader(native_origin.loader))
+        else:
+            self.origin = Origin(filename or "<unknown source>", template_name)
         self._tokens = []
         self._snapshot = None
         self._lexed_to = 0
@@ -298,6 +308,7 @@ class CompilerParser(Parser):
                 error.template_debug = get_exception_info(
                     self.source, self.origin, error, error.token
                 )
+            annotate_syntax_error(error, self.origin)
             raise
         del self.command_stack[-1 - len(enclosing) :]
         if self._changed():
@@ -337,6 +348,7 @@ class CompilerParser(Parser):
                 error.template_debug = get_exception_info(
                     self.source, self.origin, error, error.token
                 )
+            annotate_syntax_error(error, self.origin)
             return error
         return native_error
 

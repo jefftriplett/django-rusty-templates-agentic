@@ -136,6 +136,7 @@ impl ResolveFilter for CenterFilter {
                 centered.extend(std::iter::repeat_n(' ', padding - left));
                 return Ok(Some(content.map_content(|_| Cow::Owned(centered))));
             }
+            crate::fallbacks::record("filter", "center");
             let centered = py
                 .import("django.template.defaultfilters")?
                 .getattr("center")?
@@ -460,26 +461,28 @@ impl ResolveFilter for Phone2numericFilter {
         template: TemplateString<'t>,
         context: &mut Context,
     ) -> ResolveResult<'t, 'py> {
-        // Python's `str.lower()` differs from Rust's for some non-ASCII
-        // characters, so only ASCII text is converted here.
-        if let Some(text) = Text::from_variable(variable.as_ref(), py)?
-            && text.as_str().is_ascii()
-        {
-            let numeric = text
-                .as_str()
-                .bytes()
-                .map(|byte| match byte.to_ascii_lowercase() {
-                    b'a'..=b'c' => '2',
-                    b'd'..=b'f' => '3',
-                    b'g'..=b'i' => '4',
-                    b'j'..=b'l' => '5',
-                    b'm'..=b'o' => '6',
-                    b'p'..=b's' => '7',
-                    b't'..=b'v' => '8',
-                    b'w'..=b'z' => '9',
-                    other => char::from(other),
-                })
-                .collect();
+        if let Some(text) = Text::from_variable(variable.as_ref(), py)? {
+            // Keep contextual lowercasing (e.g. final sigma) intact. Limit
+            // Unicode handling to ranges with stable mappings across versions.
+            let input = text.as_str();
+            let digit = |ch: char| match ch.to_ascii_lowercase() {
+                'a'..='c' => '2',
+                'd'..='f' => '3',
+                'g'..='i' => '4',
+                'j'..='l' => '5',
+                'm'..='o' => '6',
+                'p'..='s' => '7',
+                't'..='v' => '8',
+                'w'..='z' => '9',
+                other => other,
+            };
+            let numeric = if input.is_ascii() {
+                input.bytes().map(|byte| digit(char::from(byte))).collect()
+            } else if input.chars().all(|c| c <= '\u{052f}') {
+                input.to_lowercase().chars().map(digit).collect()
+            } else {
+                return self.django.resolve(variable, py, template, context);
+            };
             return Ok(Some(text.into_content(numeric, context)));
         }
         self.django.resolve(variable, py, template, context)
@@ -540,7 +543,7 @@ impl ResolveFilter for IriencodeFilter {
 
 /// The length of the simple tag at the start of `text`, which begins with
 /// `<`: a start or end tag with an ASCII name and plain attributes, with no
-/// `<` or `>` inside it. Returns `None` for anything else, such as comments,
+/// `<` inside it. Returns `None` for anything else, such as comments,
 /// raw text elements or a bare `<`, whose handling depends on the version of
 /// Python's HTML parser.
 fn simple_tag_length(text: &str) -> Option<usize> {
@@ -570,7 +573,7 @@ fn simple_tag_length(text: &str) -> Option<usize> {
         let byte = *bytes.get(index)?;
         match quote {
             Some(open) if byte == open => quote = None,
-            Some(_) if byte == b'<' || byte == b'>' => return None,
+            Some(_) if byte == b'<' => return None,
             Some(_) => {}
             None => match byte {
                 b'>' => return Some(index + 1),
@@ -1017,7 +1020,7 @@ static HTML_UNESCAPE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 /// Whether `word` might become a link in Django's `Urlizer.handle_word`.
 /// A link needs `http`, `www.`, `@` or one of the seven gTLDs after a dot,
 /// and its middle is a substring of the word. Non-ASCII words with `.`, `@`
-/// or `:` are left to Python, because `re.IGNORECASE` matches some
+/// or `:` need a closer look, because `re.IGNORECASE` matches some
 /// non-ASCII letters.
 fn may_urlize(word: &str) -> bool {
     if !word.contains(['.', '@', ':']) {
@@ -1175,6 +1178,7 @@ fn urlize_text(
         kwargs.set_item("trim_url_limit", limit)?;
         kwargs.set_item("nofollow", true)?;
         kwargs.set_item("autoescape", autoescape)?;
+        crate::fallbacks::record("helper", "urlizer.word");
         let link: String = urlizer.call((word,), Some(&kwargs))?.str()?.extract()?;
         output.push_str(&link);
         links.insert(piece, link);
@@ -1413,12 +1417,14 @@ fn title_ascii(text: &str) -> String {
 /// `title_ascii` for text in the scripts whose case rules Rust and Python
 /// share: Latin, Greek, Cyrillic and Armenian, mixed with any uncased text.
 ///
-/// `None` leaves the text to Python. That is for a letter whose titlecase
-/// isn't its uppercase (`ß` is `Ss`, `ǆ` is `ǅ`), a capital sigma, which
-/// lowercases by position, and cased letters past Armenian, where the two
-/// Unicode versions may differ.
+/// Leave more recent scripts and Greek iota subscript mappings to Python.
 fn title_unicode(text: &str) -> Option<String> {
     let mut title: Vec<char> = Vec::with_capacity(text.len());
+    // Only the three sigma forms lowercase to σ or ς. Take them in order
+    // from the whole string so Rust handles Final_Sigma across case-ignorable
+    // punctuation and combining marks. Word initials still use titlecase.
+    let lowercase = std::cell::OnceCell::new();
+    let mut sigmas = None;
     let mut previous_cased = false;
     for character in text.chars() {
         if character.is_ascii() {
@@ -1431,20 +1437,53 @@ fn title_unicode(text: &str) -> Option<String> {
             continue;
         }
         let code = u32::from(character);
-        let special = matches!(
-            code,
-            0xDF | 0x1C4..=0x1CC | 0x1F1..=0x1F3 | 0x3A3 | 0x587 | 0x1F00..=0x1FFF
-        );
-        let cased = character.is_lowercase() || character.is_uppercase();
-        if special || (cased && code >= 0x590) {
+        // Python titlecases the first cased character and lowercases
+        // subsequent ones. Titlecase digraphs are themselves cased even
+        // though is_uppercase() and is_lowercase() both return false.
+        let digraph = match character {
+            'Ǆ'..='ǆ' => Some('ǅ'),
+            'Ǉ'..='ǉ' => Some('ǈ'),
+            'Ǌ'..='ǌ' => Some('ǋ'),
+            'Ǳ'..='ǳ' => Some('ǲ'),
+            _ => None,
+        };
+        let cased = digraph.is_some() || character.is_lowercase() || character.is_uppercase();
+        let ligature = matches!(code, 0xfb00..=0xfb06 | 0xfb13..=0xfb17);
+        // Unicode 16 added capitals for ƛ and ɤ, and Unicode 17
+        // changed ʕ from a lowercase letter to an uncased one.
+        if matches!(character, 'ƛ' | 'ɤ' | 'ʕ')
+            || (0x1f80..=0x1fff).contains(&code)
+            || (cased && code >= 0x590 && !ligature && !(0x1f00..=0x1f7f).contains(&code))
+        {
             return None;
         }
-        if !cased {
+        if matches!(character, 'Σ' | 'σ' | 'ς') {
+            let lower = sigmas
+                .get_or_insert_with(|| {
+                    lowercase
+                        .get_or_init(|| text.to_lowercase())
+                        .chars()
+                        .filter(|c| matches!(c, 'σ' | 'ς'))
+                })
+                .next()?;
+            title.push(if previous_cased { lower } else { 'Σ' });
+        } else if !cased {
             title.push(character);
         } else if previous_cased {
             title.extend(character.to_lowercase());
+        } else if let Some(letter) = digraph {
+            title.push(letter);
         } else {
-            title.extend(character.to_uppercase());
+            match character {
+                'ß' => title.extend(['S', 's']),
+                'և' => title.extend(['Ե', 'ւ']),
+                _ if ligature => {
+                    let mut letters = character.to_uppercase();
+                    title.push(letters.next()?);
+                    title.extend(letters.flat_map(char::to_lowercase));
+                }
+                _ => title.extend(character.to_uppercase()),
+            }
         }
         previous_cased = cased;
     }
@@ -1494,6 +1533,7 @@ impl ResolveFilter for TitleFilter {
         } else if let Some(title) = title_unicode(text) {
             title
         } else {
+            crate::fallbacks::record("filter", "title");
             TITLE_FILTER
                 .import(py, "django.template.defaultfilters", "title")?
                 .call1((text.as_ref(),))?

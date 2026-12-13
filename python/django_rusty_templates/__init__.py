@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+
 from django.conf import settings
 from django.template import Engine as DjangoEngine
 from django.template import TemplateDoesNotExist
@@ -5,13 +7,34 @@ from django.template.backends.base import BaseEngine
 from django.template.backends.django import Template as BackendTemplate
 from django.template.backends.django import DjangoTemplates, get_installed_libraries
 
-from .django_rusty_templates import Engine, PortableEngine, Template
+from .django_rusty_templates import (
+    Engine,
+    PortableEngine,
+    Template,
+    _finish_fallbacks,
+    _start_fallbacks,
+)
 
-__all__ = ["RustyTemplates", "Template", "PortableEngine"]
+__all__ = ["RustyTemplates", "Template", "PortableEngine", "capture_fallbacks"]
 
 # Preserve Django's implementation when conformance runners replace Engine.
 _django_get_template = DjangoEngine.get_template
 _django_select_template = DjangoEngine.select_template
+
+
+@contextmanager
+def capture_fallbacks():
+    """Count instrumented handoffs on this thread, including nested renders.
+
+    The dictionary is populated on exit, even when rendering raises.
+    Use a synchronous scope without yielding to other tasks.
+    """
+    report = {}
+    _start_fallbacks()
+    try:
+        yield report
+    finally:
+        report.update(_finish_fallbacks())
 
 
 class RustyTemplates(DjangoTemplates):

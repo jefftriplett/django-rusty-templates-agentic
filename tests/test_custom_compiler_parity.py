@@ -80,6 +80,13 @@ def loader(parser, token):
     return EchoNode(type(parser.origin.loader).__name__)
 
 
+def read_source(parser, token):
+    origin = parser.origin
+    if origin.loader is None:
+        return EchoNode("none")
+    return EchoNode(origin.loader.get_contents(origin))
+
+
 def rewrite(parser, token):
     parser.tokens[-1].contents = "rewritten"
     return EchoNode("rewrite")
@@ -144,6 +151,7 @@ COMPILERS = [
     renamed,
     inside,
     loader,
+    read_source,
     rewrite,
     replace,
     inject,
@@ -209,6 +217,7 @@ COMPILER_SOURCES = [
     "{% loader %}",
     # Changing the tokens that follow the tag.
     "{% rewrite %}{{ row }}|{{ row }}",
+    "{% if on %}{% rewrite %}{{ row }}{% endif %}",
     "{% replace %}{{ row }}",
     "{% inject %}{{ row }}",
     "{% drop %}{{ row }}!",
@@ -267,3 +276,20 @@ def test_custom_body_can_be_inspected(calls):
         results.append((template.render(Context({"row": "x", "on": True})), list(seen)))
     assert results[0] == results[1]
     assert results[0][0] == "[inspect:axb]"
+
+
+@pytest.mark.parametrize("cached", [True, False])
+def test_compiler_reads_from_selected_loader(calls, cached):
+    source = "{% read_source %}"
+    loaders = [
+        ("django.template.loaders.locmem.Loader", {}),
+        ("django.template.loaders.locmem.Loader", {"page.html": source}),
+    ]
+    if cached:
+        loaders = [("django.template.loaders.cached.Loader", loaders)]
+    options = {"builtins": [MODULE], "loaders": loaders}
+    engine = Engine(**options)
+    expected = DjangoEngine(**options).get_template("page.html").render(Context())
+    for _ in range(2):
+        assert engine.get_template("page.html").render({}) == expected == f"[{source}:]"
+    assert engine.from_string(source).render({}) == "[none:]"

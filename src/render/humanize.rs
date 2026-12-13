@@ -8,7 +8,7 @@
 //! grouped by the same code `floatformat`'s `g` suffix uses.
 //!
 //! Only plain values are handled: exact `int`, `float`, `Decimal`, `str`
-//! and `datetime` objects. Anything else, a filter argument, and Django
+//! and `datetime` objects. Unsupported inputs, arguments and Django
 //! versions this port hasn't been checked against call Django's filter.
 
 use std::borrow::Cow;
@@ -30,8 +30,9 @@ use crate::filters::{HumanizeFilter, HumanizeKind};
 use crate::render::ResolveResult;
 use crate::render::dateformat::{Formatter, format_localtime, template_localtime};
 use crate::render::filters::{
-    Blank, DecimalNumber, NumberOptions, ResolveFilter, Rounded, SAFEDATA, Sign, decimal_text,
-    floatformat, integer_argument, is_exact_safe_string, number_format, python_float_repr,
+    Blank, DecimalNumber, MAX_DECIMAL_SIZE, NumberOptions, ResolveFilter, Rounded, SAFEDATA, Sign,
+    decimal_text, fixed_point, floatformat, integer_argument, is_exact_safe_string, number_format,
+    python_float_repr,
 };
 use crate::render::timesince::{TimeSince, TimeStrings, UnitStrings, timesince};
 use crate::render::types::{AsBorrowedContent, Content, ContentString, Context};
@@ -40,16 +41,11 @@ use dtl_lexer::types::TemplateString;
 const HUMANIZE: &str = "django.contrib.humanize.templatetags.humanize";
 
 static HUMANIZE_MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
-static DATETIME: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static DECIMAL: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static UTC: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static PGETTEXT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static GETTEXT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static DATE_FILTER: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-
-/// Django's largest `Decimal` size, digits plus exponent, before
-/// `numberformat.format()` switches to scientific notation.
-const MAX_DECIMAL_SIZE: usize = 200;
 
 /// `ordinal`'s `pgettext` contexts, by the last digit of the value.
 const ORDINAL_CONTEXTS: [&str; 10] = [
@@ -353,57 +349,6 @@ fn string_value<'a>(value: &'a Content<'_, '_>) -> PyResult<Option<Cow<'a, str>>
     })
 }
 
-/// `"{:f}".format(Decimal(...))`, split into sign, integer and fraction.
-/// `None` beyond the size Django formats in scientific notation.
-fn fixed_point(number: &DecimalNumber) -> Option<Rounded> {
-    let leading_zeros = number
-        .digits
-        .iter()
-        .take_while(|&&digit| digit == 0)
-        .count()
-        .min(number.digits.len().saturating_sub(1));
-    let coefficient = &number.digits[leading_zeros..];
-    if coefficient.is_empty() {
-        return None;
-    }
-    let exponent = number.exponent.unsigned_abs();
-    if usize::try_from(exponent).ok()? + coefficient.len() > MAX_DECIMAL_SIZE {
-        return None;
-    }
-    let to_text = |digits: &[u8]| -> String {
-        digits
-            .iter()
-            .map(|&digit| char::from(b'0' + digit))
-            .collect()
-    };
-    let (integer, fraction) = if number.exponent >= 0 {
-        if coefficient == [0] {
-            // `Decimal("0E+3")` formats as "0".
-            ("0".to_string(), String::new())
-        } else {
-            let zeros = usize::try_from(number.exponent).ok()?;
-            (to_text(coefficient) + &"0".repeat(zeros), String::new())
-        }
-    } else {
-        let places = usize::try_from(exponent).ok()?;
-        if coefficient.len() > places {
-            let split = coefficient.len() - places;
-            (
-                to_text(&coefficient[..split]),
-                to_text(&coefficient[split..]),
-            )
-        } else {
-            let zeros = "0".repeat(places - coefficient.len());
-            ("0".to_string(), zeros + &to_text(coefficient))
-        }
-    };
-    Some(Rounded {
-        sign: number.sign,
-        integer,
-        fraction,
-    })
-}
-
 fn integer_digits(value: &BigInt) -> Option<Rounded> {
     let integer = value.abs().to_string();
     (integer.len() <= MAX_DECIMAL_SIZE).then(|| Rounded {
@@ -465,14 +410,69 @@ fn intcomma_number(
                 .and_then(fixed_point)
         }
         _ => match string_value(value)? {
-            Some(text) if decimal => decimal_text(&text)
-                .and_then(DecimalNumber::parse)
-                .as_ref()
-                .and_then(fixed_point),
-            Some(text) => python_int(&text).and_then(|number| integer_digits(&number.into())),
+            Some(text) => {
+                // int() and Decimal() accept fullwidth decimal digits.
+                let digits = if text.is_ascii() {
+                    text
+                } else {
+                    Cow::Owned(
+                        text.chars()
+                            .map(|ch| match ch {
+                                '０'..='９' => {
+                                    char::from_digit(ch as u32 - '０' as u32, 10).unwrap_or(ch)
+                                }
+                                _ => ch,
+                            })
+                            .collect(),
+                    )
+                };
+                if decimal {
+                    decimal_text(&digits)
+                        .and_then(DecimalNumber::parse)
+                        .as_ref()
+                        .and_then(fixed_point)
+                } else {
+                    python_int(&digits).and_then(|number| integer_digits(&number.into()))
+                }
+            }
             None => None,
         },
     })
+}
+
+/// Django's nonlocalized intcomma groups only the optional signed
+/// decimal prefix and preserves the suffix, including trailing zeros.
+fn comma_prefix(input: &str) -> Option<String> {
+    let digits = input.strip_prefix('-').unwrap_or(input);
+    let len = if input.is_ascii() {
+        digits.bytes().take_while(u8::is_ascii_digit).count()
+    } else {
+        // Keep the original glyphs. Other Unicode decimal digits need
+        // Python's regular expression character classes.
+        if !input
+            .chars()
+            .all(|c| c.is_ascii() || matches!(c, '０'..='９'))
+        {
+            return None;
+        }
+        digits
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || matches!(c, '０'..='９'))
+            .count()
+    };
+    let mut result = String::with_capacity(input.len() + len / 3);
+    if digits != input {
+        result.push('-');
+    }
+    let mut chars = digits.chars();
+    for (index, digit) in chars.by_ref().take(len).enumerate() {
+        if index != 0 && (len - index).is_multiple_of(3) {
+            result.push(',');
+        }
+        result.push(digit);
+    }
+    result.push_str(chars.as_str());
+    Some(result)
 }
 
 fn intcomma<'t, 'py>(
@@ -482,6 +482,15 @@ fn intcomma<'t, 'py>(
     context: &mut Context,
 ) -> PyResult<Option<Content<'t, 'py>>> {
     let Some(number) = intcomma_number(value, series, py)? else {
+        // On Django 5.2 a decimal point guarantees int() fails. Group
+        // the original prefix without localizing or dropping zeroes.
+        if series < (6, 0)
+            && let Some(input) = string_value(value)?
+            && input.contains('.')
+            && let Some(formatted) = comma_prefix(&input)
+        {
+            return Ok(Some(text(formatted, is_safe_input(value, py)?)));
+        }
         return Ok(None);
     };
     let options = NumberOptions {
@@ -577,15 +586,10 @@ fn naturaltime<'t, 'py>(
     if !value.is_exact_instance_of::<PyDateTime>() {
         return Ok(None);
     }
-    let module = HUMANIZE_MODULE
-        .get_or_try_init(py, || py.import(HUMANIZE).map(Bound::unbind))?
-        .bind(py);
-    // Tests and tools such as freezegun replace the module's `datetime`;
-    // leave those to Django, which reads it on every call.
-    let datetime = DATETIME.import(py, "datetime", "datetime")?;
-    if !module.getattr(intern!(py, "datetime"))?.is(datetime) {
+    let module = humanize_module(py)?;
+    let Some(datetime) = humanize_clock(module)? else {
         return Ok(None);
-    }
+    };
     let datetime_value = value.cast::<PyDateTime>()?;
     // `is_aware(value)`: `utcoffset()` isn't `None`.
     let aware = datetime_value.get_tzinfo().is_some()
@@ -640,6 +644,20 @@ fn naturaltime<'t, 'py>(
     let formatted = strings.natural_time(py, module, key, count)?.to_string();
     // `naturaltime` isn't `is_safe`, so its text is escaped.
     Ok(Some(text(formatted, false)))
+}
+
+fn humanize_clock<'py>(module: &Bound<'py, PyModule>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let py = module.py();
+    // Use the same clock as Django, including datetime subclasses used
+    // by clock-freezing tools. Arbitrary replacement objects stay in Python.
+    let datetime = module.getattr(intern!(py, "datetime"))?;
+    if !datetime
+        .cast::<PyType>()
+        .is_ok_and(|ty| ty.is_subclass_of::<PyDateTime>().unwrap_or(false))
+    {
+        return Ok(None);
+    }
+    Ok(Some(datetime))
 }
 
 fn humanize_module(py: Python<'_>) -> PyResult<&Bound<'_, PyModule>> {
@@ -748,12 +766,9 @@ fn naturalday<'t, 'py>(
         return Ok(None);
     }
     let module = humanize_module(py)?;
-    // Tests and tools such as freezegun replace the module's `datetime`;
-    // leave those to Django, which reads it on every call.
-    let datetime = DATETIME.import(py, "datetime", "datetime")?;
-    if !module.getattr(intern!(py, "datetime"))?.is(datetime) {
+    let Some(datetime) = humanize_clock(module)? else {
         return Ok(None);
-    }
+    };
     // `expects_localtime=True`.
     let value = if is_datetime {
         template_localtime(
@@ -839,8 +854,33 @@ impl ResolveFilter for HumanizeFilter {
                 (_, _, None) => "".as_content(),
             }));
         }
+        if self.kind == HumanizeKind::Intcomma && self.django.argument.is_some() {
+            let argument = self.django.resolve_argument(py, template, context)?;
+            if supported(series)
+                && let (Some(value), Some(flag)) = (&variable, argument.value())
+                && let Ok(localize) = flag.to_py(py).extract::<bool>()
+            {
+                if localize {
+                    if let Some(formatted) = intcomma(value, series, py, context)? {
+                        return Ok(Some(formatted));
+                    }
+                } else {
+                    let input = match value {
+                        Content::Int(n) => Some(Cow::Owned(n.to_string())),
+                        Content::Py(n) if n.is_exact_instance_of::<PyInt>() => {
+                            Some(Cow::Owned(n.str()?.to_str()?.to_owned()))
+                        }
+                        _ => string_value(value)?,
+                    };
+                    if let Some(formatted) = input.and_then(|s| comma_prefix(&s)) {
+                        return Ok(Some(text(formatted, is_safe_input(value, py)?)));
+                    }
+                }
+            }
+            return self.django.call(variable, argument, py, context);
+        }
         if self.kind == HumanizeKind::Naturalday {
-            // The only one with an argument: resolve it once for both paths.
+            // Resolve the optional date format once for both paths.
             let argument = self.django.resolve_argument(py, template, context)?;
             if let Some(value) = &variable
                 && supported(series)

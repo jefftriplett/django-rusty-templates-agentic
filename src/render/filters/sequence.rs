@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 
 use html_escape::encode_quoted_attribute_to_string;
+use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 use pyo3::exceptions::{PyAttributeError, PyIndexError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -553,6 +554,7 @@ impl ResolveFilter for RandomFilter {
         if let Some(Content::Py(value)) = &variable
             && !value.is_instance_of::<PyString>()
         {
+            crate::fallbacks::record("helper", "random.choice");
             let choice = RANDOM_CHOICE
                 .import(py, "random", "choice")?
                 .call1((value,));
@@ -721,7 +723,7 @@ fn dictsort_key<'py>(
 }
 
 /// The order of `keys` that a stable sort gives: by Rust comparisons for
-/// strings, integers and floats of one type, and by Python's `sorted`
+/// strings, integers and losslessly comparable numbers, and by Python's `sorted`
 /// otherwise. Returns `None` when Django's filter would return `""`.
 fn dictsort_order(
     keys: &[Bound<'_, PyAny>],
@@ -754,22 +756,38 @@ fn dictsort_order(
     if keys
         .iter()
         .all(pyo3::types::PyAnyMethods::is_exact_instance_of::<PyInt>)
-        && let Ok(ints) = keys
+    {
+        if let Ok(ints) = keys
             .iter()
             .map(pyo3::types::PyAnyMethods::extract::<i64>)
             .collect::<PyResult<Vec<_>>>()
-    {
+        {
+            return Ok(Some(sort_by(&ints, reverse, Ord::cmp)));
+        }
+        let ints = keys
+            .iter()
+            .map(pyo3::types::PyAnyMethods::extract::<BigInt>)
+            .collect::<PyResult<Vec<_>>>()?;
         return Ok(Some(sort_by(&ints, reverse, Ord::cmp)));
     }
-    if keys
-        .iter()
-        .all(pyo3::types::PyAnyMethods::is_exact_instance_of::<PyFloat>)
-        && let Ok(floats) = keys
-            .iter()
-            .map(pyo3::types::PyAnyMethods::extract::<f64>)
-            .collect::<PyResult<Vec<_>>>()
-        && !floats.iter().any(|value| value.is_nan())
-    {
+    // Mixed numeric comparisons are exact up to 2^53. Larger integers
+    // may compare equal after conversion, changing the stable sort order.
+    let numeric = |key: &Bound<'_, PyAny>| {
+        if key.is_exact_instance_of::<PyFloat>() {
+            let value = key.extract::<f64>().ok()?;
+            (!value.is_nan()).then_some(value)
+        } else if key.is_exact_instance_of::<PyInt>() {
+            let value = key.extract::<i64>().ok()?;
+            if value.unsigned_abs() <= 1 << 53 {
+                value.to_f64()
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(floats) = keys.iter().map(numeric).collect::<Option<Vec<_>>>() {
         return Ok(Some(sort_by(&floats, reverse, |a, b| {
             a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
         })));
@@ -779,6 +797,7 @@ fn dictsort_order(
     let kwargs = PyDict::new(py);
     kwargs.set_item("key", keys.getattr("__getitem__")?)?;
     kwargs.set_item("reverse", reverse)?;
+    crate::fallbacks::record("helper", "sorted");
     let sorted = py.import("builtins")?.getattr("sorted")?.call(
         (PyRange::new(py, 0, isize::try_from(keys.len())?)?,),
         Some(&kwargs),
@@ -790,19 +809,37 @@ fn dictsort_order(
     }
 }
 
-/// Django's `dictsort` and `dictsortreversed` for exact lists and tuples
-/// with a key path. Returns `None` to leave the call to Django.
+/// Sort by a dotted path or an integer item key. Choose the resolver
+/// before consuming the iterable so fallback never reads a generator twice.
 fn dictsort<'t, 'py>(
     variable: Option<&Content<'t, 'py>>,
     argument: Option<&Content<'t, 'py>>,
     reverse: bool,
     py: Python<'py>,
 ) -> PyResult<Option<Content<'t, 'py>>> {
+    enum Resolver<'a, 'py> {
+        Item(Bound<'py, PyAny>),
+        Path(Vec<&'a str>),
+    }
     let Some(Content::Py(value)) = variable else {
         return Ok(None);
     };
-    let Some(path) = argument.and_then(format_spec_text).and_then(dictsort_path) else {
+    // Numeric strings stay strings in Django's itemgetter. Only optimize
+    // exact integers that fit i64, leaving float conversion errors to Django.
+    let Some(argument) = argument else {
         return Ok(None);
+    };
+    let resolver = match argument {
+        Content::Int(n) if n.to_i64().is_some() => Resolver::Item(argument.to_py(py)),
+        Content::Py(n) if n.is_exact_instance_of::<PyInt>() && n.extract::<i64>().is_ok() => {
+            Resolver::Item(n.clone())
+        }
+        _ => {
+            let Some(path) = format_spec_text(argument).and_then(dictsort_path) else {
+                return Ok(None);
+            };
+            Resolver::Path(path)
+        }
     };
     let failed = || Some(Content::String(ContentString::String(Cow::Borrowed(""))));
     // `sorted()` makes a list of any iterable first. Django returns "" for
@@ -815,10 +852,18 @@ fn dictsort<'t, 'py>(
     };
     let mut keys = Vec::with_capacity(items.len());
     for item in &items {
-        match dictsort_key(item, &path)? {
-            Some(key) => keys.push(key),
-            None => return Ok(failed()),
-        }
+        let key = match &resolver {
+            Resolver::Item(index) => match item.get_item(index) {
+                Ok(key) => key,
+                Err(error) if dictsort_failure(&error, py) => return Ok(failed()),
+                Err(error) => return Err(error),
+            },
+            Resolver::Path(path) => match dictsort_key(item, path)? {
+                Some(key) => key,
+                None => return Ok(failed()),
+            },
+        };
+        keys.push(key);
     }
     let Some(order) = dictsort_order(&keys, reverse, py)? else {
         return Ok(failed());

@@ -73,7 +73,7 @@ CI runs it in the sanity job. If it reports your test, make the test assert on R
 
 ### Django template and admin conformance
 
-Build the extension with `uv run maturin develop`, then run a Django version locally:
+Use Python 3.13 to match CI. Build the extension with `uv run maturin develop`, then run a Django version locally.
 
 ```bash
 uv run scripts/run_django_test_suite.py --django-version 5.2 --parsed-output /tmp/django-5.2.txt --json-output /tmp/django-5.2.json
@@ -90,28 +90,22 @@ The runner clones each series into its own ignored `scripts/.django-{version}` c
 
 Existing caches retain their reference until `--django-ref stable/6.1.x` (or a tag/commit) is supplied. JSON output records the Django/Python versions, reference commit, test labels, skipped tests, and failure tracebacks. The pass percentage counts runnable test methods once, including methods with multiple failing subtests, and excludes skips. A failing suite returns a nonzero exit code.
 
-A test can also pass because its template fell back to Django's parser, which doesn't test Rusty. The runner records which tests compile a template through that fallback, reports the count, and fails when a test that isn't in `scripts/django_fallback_allowlist.txt` falls back. It also fails when a listed test that ran no longer falls back, so the list only shrinks. Today the list has 18 tests on every series, all using `register.tag` compile functions from Django's test tag libraries. `--fallback-allowlist` points at another list.
+A test can also pass because its template fell back to Django's parser, which doesn't test Rusty. The runner records which tests compile a template through that fallback, reports the count, and fails when a test that isn't in `scripts/django_fallback_allowlist.txt` falls back. It also fails when a listed test that ran no longer falls back, so the list only shrinks. The listed tests use `register.tag` compile functions from Django's test tag libraries. `--fallback-allowlist` points at another list.
 
 On Django 6.0+, the default run also includes CSP context processor, middleware, decorator, and utility tests. Local regression tests cover every registered builtin tag and filter in template syntax, since many upstream filter tests only call the Python functions. CSP integration tests additionally check the documented inline nonce, attribute tag, and media forms against enforced and report-only headers, fresh nonces per request, and lazy generation.
 
 Use `--django-checkout /path/to/django` for an existing pristine checkout; the runner leaves it unchanged and rejects tracked source/test edits. An optional `--django-ref` must match that checkout's HEAD. Add test labels to narrow a run, for example `template_tests.syntax_tests.test_csp_nonce_attr` on Django 6.1, or `admin_views.tests.AdminViewPermissionsTest.test_login`. `--raw-output` saves the complete test log. Browser tests remain skipped unless their dependencies and browser configuration are supplied.
 
 ### Rust tests with cargo
-You can also run the Rust tests:
+
+The workspace tests share an embedded Python interpreter and Django settings.
+Run them serially, as CI does, to avoid intermittent failures and hangs.
+From the project root with the virtual environment active, run
 
 ```bash
-$ cargo test --workspace
-```
-
-If you get an `ImportError` from python, you may need to set the `PYTHONPATH` environment variable:
-
-```bash
-export PYTHONPATH=/path/to/venv/lib/python3.x/site-packages
-```
-
-If you get a `ModuleNotFoundError("No module named 'tests.settings'")`, you can work around the issue by adding the project root directory to the `PYTHON_PATH` environment variable:
-```bash
-export PYTHONPATH="/path/to/django-rusty-templates:/path/to/venv/lib/python3.x/site-packages"
+export PYO3_PYTHON="$(command -v python)"
+export PYTHONPATH="$PWD/python:$PWD:$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+cargo test --workspace -- --test-threads=1
 ```
 
 ## Pre-commit hooks

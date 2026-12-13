@@ -1,13 +1,13 @@
-//! Django's `Urlizer.handle_word` for ASCII words, ported from
+//! Django's `Urlizer.handle_word` for common links, ported from
 //! `django/utils/html.py` (5.2, 6.0, 6.1 and 6.2).
 //!
 //! `handle_word` returns `None` when a word needs behavior that is hard to
 //! match exactly, and the caller then passes that word to Django's `urlizer`:
 //!
-//! - non-ASCII words (`\w`, `re.IGNORECASE` and IDN handling),
+//! - non-ASCII words without an explicit HTTP(S) or www. prefix,
 //! - links whose remaining text has `[` or `]` (IPv6 hosts, `urlsplit`
 //!   errors, and email address literals), or whose `html.unescape`d text is
-//!   non-ASCII or has brackets, tabs or newlines.
+//!   unsafe for URL splitting (brackets, tabs, newlines or unstable hosts).
 //!
 //! On 6.0+, a `www.` or bare-domain link made while `URLIZE_ASSUME_HTTPS` is
 //! off gets Django's deprecation warning. The link is built here and the
@@ -83,9 +83,6 @@ pub fn handle_word(
     unescape: &mut impl FnMut(&str) -> PyResult<String>,
     default_protocol: &mut bool,
 ) -> PyResult<Option<String>> {
-    if !word.is_ascii() {
-        return Ok(None);
-    }
     if !word.contains(['.', '@', ':']) {
         return Ok(Some(plain_word(word, safe, autoescape)));
     }
@@ -93,13 +90,21 @@ pub fn handle_word(
     if middle.contains(['[', ']']) {
         return Ok(None);
     }
+    let explicit = is_simple_url(middle);
+    let ascii = middle.is_ascii();
+    // Bare domains and email addresses have version-specific Unicode rules.
+    if !ascii && !explicit && !starts_with_ignore_case(middle, "www.") {
+        return Ok(None);
+    }
+    let short =
+        middle.len() <= MAX_URL_LENGTH || (!ascii && middle.chars().count() <= MAX_URL_LENGTH);
     let mut nofollow = true;
-    let url = if middle.len() <= MAX_URL_LENGTH && is_simple_url(middle) {
+    let url = if short && explicit {
         let Some(url) = unescaped_url(middle, unescape)? else {
             return Ok(None);
         };
         smart_urlquote(&url)
-    } else if middle.len() <= MAX_URL_LENGTH && is_simple_url_2(middle, rules) {
+    } else if short && is_simple_url_2(middle, rules) {
         let Some(url) = unescaped_url(middle, unescape)? else {
             return Ok(None);
         };
@@ -112,6 +117,8 @@ pub fn handle_word(
         };
         *default_protocol = rules.domain_validator && !rules.assume_https;
         smart_urlquote(&format!("{scheme}://{url}"))
+    } else if !ascii {
+        return Ok(None);
     } else if !middle.contains(':') && is_email_simple(middle) {
         nofollow = false;
         let Some((local, domain)) = middle.rsplit_once('@') else {
@@ -139,17 +146,33 @@ pub fn handle_word(
 }
 
 /// `html.unescape(middle)`, or `None` when the result needs Django:
-/// non-ASCII text, brackets, or characters `urlsplit` removes.
+/// brackets, characters `urlsplit` removes, or a host that may normalize
+/// to include a URL delimiter.
 fn unescaped_url(
     middle: &str,
     unescape: &mut impl FnMut(&str) -> PyResult<String>,
 ) -> PyResult<Option<String>> {
-    if !middle.contains('&') {
-        return Ok(Some(middle.to_string()));
+    let url = if middle.contains('&') {
+        let decoded = unescape(middle)?;
+        if decoded.contains(['[', ']', '\t', '\r', '\n']) {
+            return Ok(None);
+        }
+        decoded
+    } else {
+        middle.to_string()
+    };
+    if !url.is_ascii() {
+        let rest = if is_simple_url(&url) {
+            urlsplit(&url).1
+        } else {
+            &url
+        };
+        let host = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+        if !host.is_ascii() && !unicode_normalization::is_nfkc(host) {
+            return Ok(None);
+        }
     }
-    let url = unescape(middle)?;
-    let native = url.is_ascii() && !url.contains(['[', ']', '\t', '\r', '\n']);
-    Ok(native.then_some(url))
+    Ok(Some(url))
 }
 
 fn push(output: &mut String, text: &str, escape: bool) {
@@ -190,7 +213,11 @@ fn trim_punctuation<'w>(
                 // Python slices `middle[-strip:]`, which may take more than
                 // the closing brackets themselves.
                 let strip = *closing - *opening;
-                let cut = middle.len().saturating_sub(strip);
+                let cut = middle
+                    .char_indices()
+                    .rev()
+                    .nth(strip - 1)
+                    .map_or(0, |(index, _)| index);
                 if accumulate_trail {
                     trail.insert_str(0, &middle[cut..]);
                 } else {
@@ -251,10 +278,7 @@ fn is_word_byte(byte: u8) -> bool {
 fn is_simple_url(middle: &str) -> bool {
     ["http://", "https://"].iter().any(|scheme| {
         starts_with_ignore_case(middle, scheme)
-            && middle
-                .as_bytes()
-                .get(scheme.len())
-                .is_some_and(|&byte| is_word_byte(byte))
+            && middle[scheme.len()..].starts_with(dtl_lexer::common::is_word_char)
     })
 }
 
@@ -348,13 +372,19 @@ fn is_email_simple(value: &str) -> bool {
 
 /// `Urlizer.trim_url`.
 fn trim_url(text: &str, limit: Option<i64>) -> String {
-    match limit {
-        Some(limit) if i64::try_from(text.len()).unwrap_or(i64::MAX) > limit => {
-            let keep = usize::try_from(limit.saturating_sub(1)).unwrap_or(0);
-            format!("{}…", &text[..keep.min(text.len())])
-        }
-        _ => text.to_string(),
+    let Some(limit) = limit else {
+        return text.to_owned();
+    };
+    let limit = usize::try_from(limit.max(0)).unwrap_or(usize::MAX);
+    if text.len() <= limit || text.chars().count() <= limit {
+        return text.to_owned();
     }
+    let keep = limit.saturating_sub(1);
+    let cut = text
+        .char_indices()
+        .nth(keep)
+        .map_or(text.len(), |(index, _)| index);
+    format!("{}…", &text[..cut])
 }
 
 /// Python's `urllib.parse.quote(text, safe)` for UTF-8.
@@ -429,7 +459,7 @@ fn unquote_quote(segment: &str) -> String {
     quote(&unquote(segment), URL_SAFE)
 }
 
-/// Python's `urlsplit` for ASCII URLs without brackets in the host.
+/// Python's `urlsplit` for URLs without brackets in the host.
 fn urlsplit(url: &str) -> (String, &str, &str, &str, &str) {
     let (scheme, rest) = match url.find(':') {
         Some(colon)
@@ -452,7 +482,7 @@ fn urlsplit(url: &str) -> (String, &str, &str, &str, &str) {
     (scheme, netloc, path, query, fragment)
 }
 
-/// Django's `smart_urlquote` for the URLs `handle_word` builds: ASCII, with a
+/// Django's `smart_urlquote` for the URLs `handle_word` builds: with a
 /// scheme and a host, and without brackets.
 fn smart_urlquote(url: &str) -> String {
     let (scheme, netloc, path, query, fragment) = urlsplit(url);

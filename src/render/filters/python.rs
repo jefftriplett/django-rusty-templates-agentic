@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDateTime, PyString};
+use pyo3::types::{PyBool, PyDateTime, PyFloat, PyInt, PyString, PyTuple, PyType};
 
 use super::{MARK_FILTER_SAFE, ResolveFilter, SAFEDATA};
 use crate::error::PyRenderError;
@@ -48,7 +48,7 @@ impl ResolveFilter for ExternalFilter {
             }
             _ => resolve_django_argument(self.argument.as_ref(), py, template, context)?,
         };
-        call_django_filter(self.filter.bind(py), variable, argument, py, context)
+        call_django_filter(self.filter.bind(py), variable, argument, py, context, None)
     }
 }
 
@@ -95,7 +95,14 @@ impl DjangoFilter {
         py: Python<'py>,
         context: &mut Context,
     ) -> ResolveResult<'t, 'py> {
-        call_django_filter(self.filter.bind(py), variable, argument, py, context)
+        call_django_filter(
+            self.filter.bind(py),
+            variable,
+            argument,
+            py,
+            context,
+            Some(self.name),
+        )
     }
 }
 
@@ -134,6 +141,7 @@ fn call_django_filter<'t, 'py>(
     argument: ResolvedArgument<'t, 'py>,
     py: Python<'py>,
     context: &mut Context,
+    name: Option<&'static str>,
 ) -> ResolveResult<'t, 'py> {
     let value = variable.unwrap_or_else(|| "".as_content());
     if filter.is(TIME_FILTER.import(py, "django.template.defaultfilters", "time")?) {
@@ -167,6 +175,10 @@ fn call_django_filter<'t, 'py>(
     } else {
         None
     };
+    match name {
+        Some(name) => crate::fallbacks::record("filter", name),
+        None => crate::fallbacks::record("callback", "filter"),
+    }
     let result = filter.call(pyo3::types::PyTuple::new(py, args)?, kwargs.as_ref())?;
     let result = if preserve_safe {
         MARK_FILTER_SAFE
@@ -176,6 +188,69 @@ fn call_django_filter<'t, 'py>(
         result
     };
     Ok(Some(Content::Py(result)))
+}
+
+/// The two pure formatting filters in Django's `admin_urls` library. URL
+/// resolution and preservation of query parameters remain Django services.
+pub(super) fn admin_url<'t, 'py>(
+    filter: &DjangoFilter,
+    variable: Option<Content<'t, 'py>>,
+    py: Python<'py>,
+    template: TemplateString<'t>,
+    context: &mut Context,
+) -> ResolveResult<'t, 'py> {
+    static UUID: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    const HEX: &[u8] = b"0123456789ABCDEF";
+    let argument = filter.resolve_argument(py, template, context)?;
+    let value = variable.unwrap_or_else(|| "".as_content());
+    let result = if filter.name == "admin_urlname" {
+        let opts = value.to_py(py);
+        // Evaluate both attributes before converting either to text, as
+        // Python does for the tuple passed to % formatting.
+        let app = opts.getattr(intern!(py, "app_label"))?;
+        let model = opts.getattr(intern!(py, "model_name"))?;
+        let action = argument
+            .value()
+            .map_or_else(|| py.None().into_bound(py), |arg| arg.to_py(py));
+        format!(
+            "admin:{}_{}_{}",
+            app.str()?.to_str()?,
+            model.str()?.to_str()?,
+            action.str()?.to_str()?
+        )
+    } else {
+        let object = value.to_py(py);
+        // Django leaves non-string primary keys unchanged. Keep custom
+        // classes on its path, including proxies with dynamic __class__.
+        if object.is_exact_instance_of::<PyInt>()
+            || object.is_none()
+            || object.is_exact_instance_of::<PyBool>()
+            || object.is_exact_instance_of::<PyFloat>()
+            || object.is_exact_instance_of::<PyTuple>()
+            || (!object.is_instance_of::<PyString>()
+                && object.get_type().is(UUID.import(py, "uuid", "UUID")?))
+        {
+            return Ok(Some(Content::Py(object)));
+        }
+        if !object.is_exact_instance_of::<PyString>() && !super::is_exact_safe_string(&object)? {
+            return filter.call(Some(value), argument, py, context);
+        }
+        let text = object.cast::<PyString>().map_err(PyErr::from)?.to_str()?;
+        let mut output = String::with_capacity(text.len());
+        // django.contrib.admin.utils.QUOTE_MAP uses _XX, including for '_'.
+        for ch in text.chars() {
+            if ch.is_ascii() && b"\":/_#?;@&=+$,[]<>%\n\\".contains(&(ch as u8)) {
+                let byte = ch as usize;
+                output.push('_');
+                output.push(char::from(HEX[byte >> 4]));
+                output.push(char::from(HEX[byte & 15]));
+            } else {
+                output.push(ch);
+            }
+        }
+        output
+    };
+    Ok(Some(Content::Py(PyString::new(py, &result).into_any())))
 }
 
 impl ResolveFilter for DjangoFilter {
@@ -221,6 +296,7 @@ impl ResolveFilter for PprintFilter {
         let Some(value) = value else {
             return self.django.resolve(variable, py, template, context);
         };
+        crate::fallbacks::record("helper", "pprint.pformat");
         let formatted = match PFORMAT.import(py, "pprint", "pformat")?.call1((value,)) {
             Ok(formatted) => formatted.str()?.to_str()?.to_string(),
             Err(error) if error.is_instance_of::<pyo3::exceptions::PyException>(py) => format!(

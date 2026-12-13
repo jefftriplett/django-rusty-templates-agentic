@@ -119,6 +119,7 @@ impl Resolve for Url {
                         .unwrap_or_else(|| "".as_content()),
                 )?;
             }
+            crate::fallbacks::record("service", "reverse");
             reverse.call1((
                 view_name,
                 py.None(),
@@ -131,6 +132,7 @@ impl Resolve for Url {
             for (key, value) in &self.kwargs {
                 kwargs.set_item(key, value.resolve(py, template, context, failures)?)?;
             }
+            crate::fallbacks::record("service", "reverse");
             reverse.call1((view_name, py.None(), py.None(), kwargs, current_app))
         };
         let url = match url {
@@ -630,6 +632,7 @@ fn render_python_node<'py>(
     let live = context.formatting_context.as_ref().ok_or_else(|| {
         pyo3::exceptions::PyRuntimeError::new_err("Interop regions require a live Django Context")
     })?;
+    crate::fallbacks::record("callback", "python_node");
     let output = node
         .0
         .bind(py)
@@ -692,33 +695,27 @@ impl Render for Tag {
                 }
                 result
             }
-            Self::With { assignments, nodes } => {
+            Self::With {
+                assignments,
+                nodes,
+                callback_free,
+            } => {
                 let values = assignments
                     .iter()
                     .map(|(name, value)| {
                         value
                             .resolve(py, template, context, ResolveFailures::Raise)
-                            .map(|value| (name, value.unwrap_or_else(|| "".as_content()).to_py(py)))
+                            .map(|value| {
+                                (
+                                    name.as_str(),
+                                    value.unwrap_or_else(|| "".as_content()).to_py(py),
+                                )
+                            })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                let pushed = match &context.formatting_context {
-                    Some(live) => super::live::push(live.bind(py)).map(|()| true)?,
-                    None => false,
-                };
-                // Django's `with context.push(**values)`: the names, and
-                // anything the body assigns, last until the scope closes.
-                let values = values
-                    .into_iter()
-                    .map(|(name, value)| (name.as_str(), value));
-                let rendered = context
-                    .push_bindings(py, values)
-                    .map_err(Into::into)
-                    .and_then(|()| nodes.render_into(py, template, context, output));
-                context.pop_variables();
-                if pushed && let Some(live) = &context.formatting_context {
-                    super::live::pop(live.bind(py))?;
-                }
-                rendered
+                render_with_bindings(py, context, *callback_free, values, |context| {
+                    nodes.render_into(py, template, context, output)
+                })
             }
             Self::Block { name, nodes } => {
                 // A native child's override is in the native block stack,
@@ -906,6 +903,7 @@ impl Render for Tag {
                         }
                     } else if !target.is_none() {
                         let python_context = context.django_context(py)?;
+                        crate::fallbacks::record("helper", "regroup.expression");
                         let expression = group
                             .expression
                             .get_or_try_init(py, || {
@@ -1037,6 +1035,7 @@ impl Render for Tag {
                         ctx
                     }
                 };
+                crate::fallbacks::record("tag", "debug");
                 Cow::Owned(
                     DEBUG_NODE
                         .import(py, "django.template.defaulttags", "DebugNode")?
@@ -1090,9 +1089,7 @@ impl Render for Tag {
             Self::QueryString(tag) => {
                 let mut args = build_args(py, template, context, &tag.args)?;
                 let kwargs = build_kwargs(py, template, context, &tag.kwargs)?;
-                if args.is_empty()
-                    && let Some(output) = native_querystring(py, context, kwargs.as_ref())?
-                {
+                if let Some(output) = native_querystring(py, context, &args, kwargs.as_ref())? {
                     return Ok(if let Some(target) = &tag.target_var {
                         context.insert(target.clone(), PyString::new(py, &output).into_any())?;
                         Cow::Borrowed("")
@@ -1108,6 +1105,7 @@ impl Render for Tag {
                     python_context.setattr("request", request.bind(py))?;
                 }
                 args.push_front(python_context);
+                crate::fallbacks::record("tag", "querystring");
                 let output = tag
                     .func
                     .bind(py)
@@ -1134,6 +1132,37 @@ impl Render for Tag {
 }
 
 impl For {
+    // Only look ahead to an unconditional first include. An earlier expression
+    // could change the loader cache before we reach the include.
+    fn cached_include_body(
+        &self,
+        py: Python<'_>,
+        template: TemplateString<'_>,
+        context: &mut Context,
+    ) -> PyResult<bool> {
+        use crate::parse::TokenTree;
+
+        let mut nodes = self.body.iter();
+        let Some(TokenTree::Tag(tag)) = nodes.find(|node| !matches!(node, TokenTree::Text(_)))
+        else {
+            return Ok(false);
+        };
+        let Tag::Include(include) = tag.as_ref() else {
+            return Ok(false);
+        };
+        if !crate::parse::callback_free(nodes.as_slice()) {
+            return Ok(false);
+        }
+        let name = match &include.template_name {
+            IncludeTemplateName::Text(text) => {
+                super::common::unescape_literal(template.content(text.at)).into_owned()
+            }
+            IncludeTemplateName::Relative(relative) => relative.path.clone(),
+            IncludeTemplateName::Variable(_) => return Ok(false),
+        };
+        context.pin_native_include(py, &include.engine, name, include.id)
+    }
+
     fn render_python_into(
         &self,
         iterable: &Bound<'_, PyAny>,
@@ -1164,6 +1193,28 @@ impl For {
         if self.reversed {
             list.reverse();
         }
+        // Resolve and exhaust the iterator before checking the cache. Empty
+        // branches and custom iterator side effects keep their usual order.
+        if context.formatting_context.is_some()
+            && self.variables.names.len() == 1
+            && self.cached_include_body(py, template, context)?
+            && let Some(result) = context.shadowed(py, |context| {
+                self.render_rows(py, template, context, rendered, std::mem::take(&mut list))
+            })?
+        {
+            return result;
+        }
+        self.render_rows(py, template, context, rendered, list)
+    }
+
+    fn render_rows(
+        &self,
+        py: Python<'_>,
+        template: TemplateString<'_>,
+        context: &mut Context,
+        rendered: &mut String,
+        list: Vec<Bound<'_, PyAny>>,
+    ) -> super::RenderIntoResult {
         let mut join = super::JoinResults::default();
         let scopes = context.scope_depth();
         context.push_for_loop(py, list.len());
@@ -1530,50 +1581,65 @@ impl Include {
     }
 }
 
+/// Resolve all assignments before entering this scope. An unobservable
+/// Django context can keep both the bindings and body assignments in Rust.
+fn render_with_bindings<'py, T>(
+    py: Python<'py>,
+    context: &mut Context,
+    callback_free: bool,
+    mut values: Vec<(&str, Bound<'py, PyAny>)>,
+    mut body: impl FnMut(&mut Context) -> Result<T, PyRenderError>,
+) -> Result<T, PyRenderError> {
+    let mut render = |context: &mut Context| {
+        if let Some(live) = &context.formatting_context {
+            super::live::push(live.bind(py))?;
+        }
+        let rendered = context
+            .push_bindings(py, std::mem::take(&mut values))
+            .map_err(Into::into)
+            .and_then(|()| body(context));
+        context.pop_variables();
+        if let Some(live) = &context.formatting_context {
+            super::live::pop(live.bind(py))?;
+        }
+        rendered
+    };
+    if callback_free
+        && context.formatting_context.is_some()
+        && let Some(result) = context.shadowed(py, &mut render)?
+    {
+        return result;
+    }
+    render(context)
+}
+
 impl Include {
     fn with_include_context<T>(
         &self,
         py: Python<'_>,
         template: TemplateString<'_>,
         context: &mut Context,
-        render: impl FnOnce(&mut Context) -> Result<T, PyRenderError>,
+        include: &IncludeTemplate<'_>,
+        mut render: impl FnMut(&mut Context) -> Result<T, PyRenderError>,
     ) -> Result<T, PyRenderError> {
         match self.only {
             false => {
-                let mut names = Vec::new();
-                let mut values = Vec::new();
+                let mut values = Vec::with_capacity(self.kwargs.len());
                 for (at, element) in &self.kwargs {
-                    let key = template.content(*at);
-                    names.push(key);
-
-                    match element.resolve(
-                        py,
-                        template,
-                        context,
-                        ResolveFailures::IgnoreVariableDoesNotExist,
-                    )? {
-                        Some(value) => values.push(value.to_py(py)),
-                        None => values.push(PyString::new(py, "").into_any()),
-                    }
+                    let value = element
+                        .resolve(
+                            py,
+                            template,
+                            context,
+                            ResolveFailures::IgnoreVariableDoesNotExist,
+                        )?
+                        .unwrap_or_else(|| "".as_content())
+                        .to_py(py);
+                    values.push((template.content(*at), value));
                 }
-                let scope = if let Some(live) = &context.formatting_context {
-                    Some(live.bind(py).call_method0("push")?)
-                } else {
-                    None
-                };
-                context.push_scope(&names);
-                for (key, value) in names.iter().zip(values) {
-                    if let Some(live) = &context.formatting_context {
-                        live.bind(py).set_item(key, &value)?;
-                    }
-                    context.append(key.to_string(), value);
-                }
-                let rendered = render(context);
-                context.pop_variables();
-                if let Some(scope) = scope {
-                    scope.call_method1("__exit__", (py.None(), py.None(), py.None()))?;
-                }
-                rendered
+                let callback_free = context.formatting_context.is_some()
+                    && matches!(include, IncludeTemplate::Template(child) if child.can_shadow_include(py)?);
+                render_with_bindings(py, context, callback_free, values, render)
             }
             true => {
                 // Django's `Context.new()` starts from the built-in names.
@@ -1630,7 +1696,7 @@ impl Render for Include {
     ) -> RenderResult<'t> {
         let template_name = self.resolve_template_name(py, template, context)?;
         let include = self.get_template(template_name, py, template, context)?;
-        self.with_include_context(py, template, context, |context| {
+        self.with_include_context(py, template, context, &include, |context| {
             include
                 .render(py, context, self.template_at(), template)
                 .map(|content| Cow::Owned(content.into_owned()))
@@ -1646,7 +1712,7 @@ impl Render for Include {
     ) -> super::RenderIntoResult {
         let template_name = self.resolve_template_name(py, template, context)?;
         let include = self.get_template(template_name, py, template, context)?;
-        self.with_include_context(py, template, context, |context| {
+        self.with_include_context(py, template, context, &include, |context| {
             include.render_into(py, context, self.template_at(), template, output)
         })
     }
@@ -1661,6 +1727,7 @@ fn call_tag<'py>(
     kwargs: Option<Bound<'py, PyDict>>,
 ) -> Result<Bound<'py, PyAny>, PyRenderError> {
     let func = func.bind(py);
+    crate::fallbacks::record("callback", "simple_tag");
     match func.call(
         PyTuple::new(py, args).expect("All arguments should be valid Python objects"),
         kwargs.as_ref(),
@@ -1900,7 +1967,8 @@ fn inclusion_values<'py>(
 /// One value for a query string key, or `None` when only Django's
 /// function knows how to handle it.
 fn query_value(value: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
-    if value.is_instance_of::<PyString>()
+    if value.is_exact_instance_of::<PyString>()
+        || super::filters::is_exact_safe_string(value)?
         || value.is_exact_instance_of::<PyInt>()
         || value.is_exact_instance_of::<PyFloat>()
         || value.is_exact_instance_of::<PyBool>()
@@ -1935,30 +2003,54 @@ fn is_utf8(encoding: &Bound<'_, PyAny>) -> bool {
         .is_ok_and(|name| matches!(name.to_ascii_lowercase().as_str(), "utf-8" | "utf8"))
 }
 
-/// Django's `{% querystring %}` without positional mappings: the request's
-/// `GET` updated with plain keyword values. `None` means Django's function
-/// must handle the call, which it then does with identical semantics.
-fn native_querystring(
-    py: Python<'_>,
+fn query_values(value: &Bound<'_, PyAny>, modern: bool) -> PyResult<Option<Vec<String>>> {
+    let mut values = Vec::new();
+    for item in value.try_iter()? {
+        let item = item?;
+        if item.is_none() && modern {
+            continue;
+        }
+        let item = if item.is_none() {
+            "None".to_string()
+        } else if let Some(item) = query_value(&item)? {
+            item
+        } else {
+            return Ok(None);
+        };
+        values.push(item);
+    }
+    Ok(Some(values))
+}
+
+/// Encode exact dictionaries and `QueryDict` instances. A custom mapping or iterable
+/// must reach Django before any user-defined iteration takes place.
+fn native_querystring<'py>(
+    py: Python<'py>,
     context: &Context,
-    kwargs: Option<&Bound<'_, PyDict>>,
+    args: &VecDeque<Bound<'py, PyAny>>,
+    kwargs: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<Option<String>> {
-    if context.formatting_context.is_some() {
+    let modern = context.django_series(py)? >= (6, 0);
+    if !modern
+        && (args.len() > 1 || kwargs.is_some_and(|kw| kw.contains("query_dict").unwrap_or(true)))
+    {
         return Ok(None);
     }
-    let Some(request) = &context.request else {
-        return Ok(None);
-    };
-    let Ok(get) = request.bind(py).getattr(intern!(py, "GET")) else {
-        return Ok(None);
+    let request_get = if args.is_empty() {
+        if context.formatting_context.is_some() {
+            return Ok(None);
+        }
+        let Some(request) = &context.request else {
+            return Ok(None);
+        };
+        let Ok(get) = request.bind(py).getattr(intern!(py, "GET")) else {
+            return Ok(None);
+        };
+        Some(get)
+    } else {
+        None
     };
     let query_dict = QUERY_DICT.import(py, "django.http", "QueryDict")?;
-    if !get.get_type().is(query_dict) || !is_utf8(&get.getattr(intern!(py, "encoding"))?) {
-        return Ok(None);
-    }
-    // Django 6.0 builds a fresh QueryDict, which uses DEFAULT_CHARSET and
-    // drops None from lists. Django 5.2 copies `GET` and keeps them.
-    let modern = context.django_series(py)? >= (6, 0);
     if modern
         && !is_utf8(
             &QUERY_SETTINGS
@@ -1975,50 +2067,45 @@ fn native_querystring(
             params.push((key, values));
         }
     };
-    let list = |value: &Bound<'_, PyAny>| -> PyResult<Option<Vec<String>>> {
-        let mut values = Vec::new();
-        for item in value.try_iter()? {
-            let item = item?;
-            if item.is_none() && modern {
-                continue;
+    let mut params: Vec<(String, Vec<String>)> = Vec::new();
+    // Django 5.2 copies one QueryDict. Django 6+ merges mappings from
+    // left to right, then applies keyword changes. Keep insertion order.
+    let mut get_empty = true;
+    for mapping in request_get
+        .iter()
+        .chain(args)
+        .chain(kwargs.map(Bound::as_any))
+    {
+        let is_kwargs = kwargs.is_some_and(|kw| kw.is(mapping));
+        if mapping.get_type().is(query_dict) {
+            if !is_utf8(&mapping.getattr(intern!(py, "encoding"))?) {
+                return Ok(None);
             }
-            let item = if item.is_none() {
-                "None".to_string()
-            } else if let Some(item) = query_value(&item)? {
-                item
+        } else if !mapping.is_exact_instance_of::<PyDict>() || (!modern && !is_kwargs) {
+            return Ok(None);
+        }
+        for (key, value) in mapping.cast::<PyDict>()?.iter() {
+            if !key.is_exact_instance_of::<PyString>() {
+                return Ok(None);
+            }
+            let key = key.extract::<String>()?;
+            if value.is_none() {
+                params.retain(|(name, _)| *name != key);
+            } else if value.is_exact_instance_of::<PyList>()
+                || value.is_exact_instance_of::<PyTuple>()
+            {
+                let Some(values) = query_values(&value, modern)? else {
+                    return Ok(None);
+                };
+                set(&mut params, key, values);
+            } else if let Some(value) = query_value(&value)? {
+                set(&mut params, key, vec![value]);
             } else {
                 return Ok(None);
-            };
-            values.push(item);
+            }
         }
-        Ok(Some(values))
-    };
-    let mut params: Vec<(String, Vec<String>)> = Vec::new();
-    let get_dict = get.cast::<PyDict>()?;
-    for (key, values) in get_dict.iter() {
-        let Ok(key) = key.extract::<String>() else {
-            return Ok(None);
-        };
-        let Some(values) = list(&values)? else {
-            return Ok(None);
-        };
-        set(&mut params, key, values);
-    }
-    let get_empty = params.is_empty();
-    for (key, value) in kwargs.into_iter().flat_map(PyDictMethods::iter) {
-        let key: String = key.extract()?;
-        if value.is_none() {
-            params.retain(|(name, _)| *name != key);
-        } else if value.is_exact_instance_of::<PyList>() || value.is_exact_instance_of::<PyTuple>()
-        {
-            let Some(values) = list(&value)? else {
-                return Ok(None);
-            };
-            set(&mut params, key, values);
-        } else if let Some(value) = query_value(&value)? {
-            set(&mut params, key, vec![value]);
-        } else {
-            return Ok(None);
+        if !is_kwargs {
+            get_empty = params.is_empty();
         }
     }
     if !modern && params.is_empty() && get_empty {
@@ -2052,6 +2139,7 @@ impl InclusionTag {
     ) -> Result<T, PyRenderError> {
         let mut args = build_args(py, template, context, &self.call.args)?;
         let kwargs = build_kwargs(py, template, context, &self.call.kwargs)?;
+        crate::fallbacks::record("callback", "inclusion_tag");
         let func = self.call.func.bind(py);
         // Django passes the live context, so changes the function makes
         // reach later nodes.
@@ -2454,6 +2542,7 @@ impl Render for FirstOf {
                             .import(py, "django.utils.safestring", "SafeString")?
                             .call1((output.as_ref(),))?
                     } else {
+                        crate::fallbacks::record("format", "render_value_in_context");
                         RENDER_FIRSTOF_VALUE
                             .import(py, "django.template.base", "render_value_in_context")?
                             .call1((content.to_py(py), context.django_context(py)?))?

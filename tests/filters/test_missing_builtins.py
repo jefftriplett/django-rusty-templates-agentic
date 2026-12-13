@@ -845,7 +845,8 @@ def test_truncation_text_is_cached_for_the_render(monkeypatch):
     source = "{% for value in values %}{{ value|truncatechars:3 }}{% endfor %}"
     context = {"values": ["abcdefghij", "héllo wörld"] * 10}
     with translation.override("en"):
-        engines["rusty"].from_string(source).render(context)
+        output = engines["rusty"].from_string(source).render(context)
+    assert output == "ab…hé…" * 10
     assert len(calls) == 1
 
 
@@ -1568,6 +1569,24 @@ def test_active_language_follows_language_code_setting(settings):
     assert first[0] != second[0]
 
 
+def test_default_language_change_during_render(settings):
+    def switch():
+        settings.LANGUAGE_CODE = "de"
+        return ""
+
+    source = "{{ n|floatformat:2 }}{{ switch }}|{{ n|floatformat:2 }}"
+    with translation.override("en"):
+        for name in ("django", "rusty"):
+            translation.deactivate()
+            settings.LANGUAGE_CODE = "en"
+            assert (
+                engines[name]
+                .from_string(source)
+                .render({"n": 123.456, "switch": switch})
+                == "123.46|123,46"
+            )
+
+
 def test_active_language_in_other_threads():
     import threading
 
@@ -2131,6 +2150,12 @@ PEOPLE = [
         (PEOPLE, "_private"),
         (PEOPLE, "info._private"),
         (PEOPLE, "0"),
+        ([("a", 2), ("b", 1), ("c", 2)], -1),
+        ([{0: "A"}, {0: "B"}], 0),
+        ([{"0": "A"}], 0),
+        ([("a",)], 2),
+        ([None], 0),
+        ([("a",)], 10**400),
         (PEOPLE, "1e3"),
         (PEOPLE, "nan"),
         (PEOPLE, " inf "),
@@ -2901,11 +2926,12 @@ def test_urlize_warns_like_django(settings):
         template = engines[name].from_string("{{ value|urlize }}")
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            template.render({"value": "www.example.com and plain words."})
+            output = template.render({"value": "www.example.com and plain words."})
+        result = output, [(w.category, str(w.message)) for w in caught]
         if name == "django":
-            expected = [(w.category, str(w.message)) for w in caught]
+            expected = result
         else:
-            assert [(w.category, str(w.message)) for w in caught] == expected
+            assert result == expected
 
 
 @pytest.mark.parametrize(
@@ -2937,3 +2963,15 @@ def test_urlize_replaced_builtin(monkeypatch, name):
     source = "{{ value|" + name + (":5" if name == "urlizetrunc" else "") + " }}"
     django, rusty = render_both(source, {"value": "http://a.com"})
     assert rusty == django == "replacement"
+
+
+@pytest.mark.parametrize(
+    "value", ["1-Café", "İ-ABC", "ΟΣ", "ДОМ-FLOWERS", mark_safe("<É>")]
+)
+def test_unicode_phone2numeric_stays_native(value):
+    from django_rusty_templates import capture_fallbacks
+
+    with capture_fallbacks() as report:
+        django, rusty = render_both("{{ value|phone2numeric }}", {"value": value})
+    assert isinstance(django, str) and rusty == django
+    assert "filter" not in report

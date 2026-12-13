@@ -19,6 +19,7 @@ TEXTS = [
     "nothing to link here",
     "<b>www.example.com</b> & co",
     "www.exämple.com and www.example.com",
+    "www.例子.com/東京?q=é&amp;x=1 www.例子.com/東京?q=é&amp;x=1",
 ]
 
 SOURCES = [
@@ -58,8 +59,10 @@ def test_assume_https_gives_https_without_warning(text):
 
 @pytest.mark.skipif(django.VERSION < (6, 0), reason="Django 6.0 added the warning")
 def test_warning_is_an_error_when_filters_say_so():
+    from django.utils.deprecation import RemovedInDjango2028Warning
+
     template = engines["rusty"].from_string("{{ text|urlize }}")
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        with pytest.raises(PendingDeprecationWarning):
+        with pytest.raises(RemovedInDjango2028Warning):
             template.render({"text": "www.example.com"})

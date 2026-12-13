@@ -1,10 +1,8 @@
-use crate::gc::{Gc, Trace};
+use crate::gc::{Gc, GcOnceLock, Trace};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use encoding_rs::Encoding;
-use pyo3::exceptions::PyUnicodeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyDict;
@@ -15,11 +13,27 @@ use crate::template::django_rusty_templates::{Engine, Template, TemplateDoesNotE
 
 static APPS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
-fn normalize_newlines(contents: &str) -> Cow<'_, str> {
-    if contents.contains('\r') {
-        Cow::Owned(contents.replace("\r\n", "\n").replace('\r', "\n"))
+fn decode_template(py: Python<'_>, bytes: Vec<u8>, charset: &str) -> PyResult<String> {
+    // Keep the common case in Rust. Let Python handle other codecs and
+    // construct UnicodeDecodeError with the original bytes and offsets.
+    let bytes = if charset.eq_ignore_ascii_case("utf-8") || charset.eq_ignore_ascii_case("utf8") {
+        match String::from_utf8(bytes) {
+            Ok(contents) => return Ok(contents),
+            Err(error) => error.into_bytes(),
+        }
     } else {
-        Cow::Borrowed(contents)
+        bytes
+    };
+    pyo3::types::PyBytes::new(py, &bytes)
+        .call_method1("decode", (charset,))?
+        .extract()
+}
+
+fn normalize_newlines(contents: String) -> String {
+    if contents.contains('\r') {
+        contents.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        contents
     }
 }
 
@@ -76,31 +90,20 @@ pub fn get_app_template_dirs(py: Python<'_>, dirname: &str) -> Result<Vec<PathBu
 pub struct FileSystemLoader {
     pub dirs: Vec<PathBuf>,
     pub uses_engine_dirs: bool,
-    encoding: &'static Encoding,
 }
 
 impl FileSystemLoader {
-    pub fn new(dirs: Vec<PathBuf>, encoding: &'static Encoding) -> Self {
+    pub fn new(dirs: Vec<PathBuf>) -> Self {
         Self {
             dirs,
-            encoding,
             uses_engine_dirs: false,
         }
     }
 
-    pub fn with_engine_dirs(dirs: Vec<PathBuf>, encoding: &'static Encoding) -> Self {
+    pub fn with_engine_dirs(dirs: Vec<PathBuf>) -> Self {
         Self {
             dirs,
-            encoding,
             uses_engine_dirs: true,
-        }
-    }
-
-    pub fn from_pathbuf(dirs: Vec<PathBuf>, encoding: &'static Encoding) -> Self {
-        Self {
-            dirs,
-            encoding,
-            uses_engine_dirs: false,
         }
     }
 
@@ -134,42 +137,17 @@ impl FileSystemLoader {
                 }
                 Err(error) => return Ok(Err(error.into())),
             };
-            if Encoding::for_label(engine.file_charset.as_bytes()).is_none() {
-                let contents = pyo3::types::PyBytes::new(py, &bytes)
-                    .call_method1("decode", (&engine.file_charset,))
-                    .and_then(|value| value.extract::<String>());
-                return Ok(contents.map(|contents| {
-                    Lookup::source(normalize_newlines(&contents).into_owned(), path)
-                }));
-            }
-            let (contents, encoding, malformed) = self.encoding.decode(&bytes);
-            if malformed {
-                return Ok(Err(PyUnicodeError::new_err(format!(
-                    "Could not open {} with {} encoding.",
-                    path.display(),
-                    encoding.name()
-                ))));
-            }
-            return Ok(Ok(Lookup::source(
-                normalize_newlines(&contents).into_owned(),
-                path,
-            )));
+            return Ok(decode_template(py, bytes, &engine.file_charset)
+                .map(|contents| Lookup::source(normalize_newlines(contents), path)));
         }
         Err(LoaderError { tried })
     }
 }
 #[derive(Debug)]
-pub struct AppDirsLoader {
-    encoding: &'static Encoding,
-}
+pub struct AppDirsLoader;
 
 impl AppDirsLoader {
-    pub fn new(encoding: &'static Encoding) -> Self {
-        Self { encoding }
-    }
-
     fn find_template(
-        &self,
         py: Python<'_>,
         template_name: &str,
         engine: &Engine,
@@ -178,7 +156,7 @@ impl AppDirsLoader {
             Ok(dirs) => dirs,
             Err(e) => return Ok(Err(e)),
         };
-        let filesystem_loader = FileSystemLoader::from_pathbuf(dirs, self.encoding);
+        let filesystem_loader = FileSystemLoader::new(dirs);
         filesystem_loader.find_template(py, template_name, engine)
     }
 }
@@ -412,11 +390,18 @@ impl LocMemLoader {
     }
 }
 #[derive(Debug)]
-pub struct ExternalLoader {}
+pub struct ExternalLoader {
+    pub name: String,
+    pub class: Py<PyAny>,
+    pub args: Vec<Py<PyAny>>,
+    pub instance: GcOnceLock<Py<PyAny>>,
+}
 
-impl ExternalLoader {
-    fn find_template(&self) -> Result<PyResult<Lookup>, LoaderError> {
-        std::todo!() // Bail here because it does not make much sense to convert from PyErr to empty LoaderError
+impl Trace for ExternalLoader {
+    fn trace(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.class.trace(visit)?;
+        self.args.trace(visit)?;
+        self.instance.trace(visit)
     }
 }
 
@@ -426,11 +411,18 @@ pub enum Loader {
     AppDirs(AppDirsLoader),
     Cached(CachedLoader),
     LocMem(LocMemLoader),
-    #[expect(dead_code, reason = "external loaders are not wired up yet")]
-    External(ExternalLoader),
+    External(Gc<ExternalLoader>),
 }
 
 impl Loader {
+    pub fn has_external(&self) -> bool {
+        match self {
+            Self::External(_) => true,
+            Self::Cached(loader) => loader.loaders.iter().any(Self::has_external),
+            _ => false,
+        }
+    }
+
     /// Find `template_name` without compiling it.
     ///
     /// Compiling can run Python tag compile functions, which may load other
@@ -444,10 +436,13 @@ impl Loader {
     ) -> Result<PyResult<Lookup>, LoaderError> {
         match self {
             Self::FileSystem(loader) => loader.find_template(py, template_name, engine),
-            Self::AppDirs(loader) => loader.find_template(py, template_name, engine),
+            Self::AppDirs(_) => AppDirsLoader::find_template(py, template_name, engine),
             Self::Cached(loader) => loader.find_template(py, template_name, engine),
             Self::LocMem(loader) => loader.find_template(template_name),
-            Self::External(loader) => loader.find_template(),
+            // Python loader methods must never run under the loader lock.
+            Self::External(_) => Ok(Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "Custom loaders require the unlocked loader interface",
+            ))),
         }
     }
 
@@ -498,33 +493,12 @@ impl Lookup {
         }
     }
 
-    /// `into_template` for a lookup whose loader sits at `prefix` among the
-    /// engine's loaders. A custom tag compiler sees the whole path while the
-    /// template compiles; the template keeps its path relative to `prefix`.
-    pub fn into_template_at(
-        mut self,
-        py: Python<'_>,
-        template_name: &str,
-        engine: Gc<Engine>,
-        prefix: &[usize],
-    ) -> PyResult<Template> {
-        let compiling = matches!(self, Self::Source { .. });
-        if compiling {
-            self.loader_path_mut().splice(0..0, prefix.iter().copied());
-        }
-        let mut template = self.into_template(py, template_name, engine)?;
-        if compiling {
-            let relative = template.loader_path[prefix.len()..].to_vec();
-            template.set_loader_path(relative);
-        }
-        Ok(template)
-    }
-
     pub fn into_template(
         self,
         py: Python<'_>,
         template_name: &str,
         engine: Gc<Engine>,
+        loader_prefix: &[usize],
     ) -> PyResult<Template> {
         match self {
             Self::Cached(template) => Ok(template),
@@ -532,7 +506,18 @@ impl Lookup {
                 contents,
                 path,
                 loader_path,
-            } => Template::new_loaded(py, &contents, path, template_name, engine, loader_path),
+            } => {
+                let mut template = Template::new(
+                    py,
+                    &contents,
+                    path,
+                    template_name,
+                    engine,
+                    (loader_prefix, &loader_path),
+                )?;
+                template.set_loader_path(loader_path);
+                Ok(template)
+            }
         }
     }
 }
@@ -559,7 +544,7 @@ mod tests {
         template_name: &str,
         engine: Gc<Engine>,
     ) -> Result<PyResult<Template>, LoaderError> {
-        Ok(found?.and_then(|lookup| lookup.into_template(py, template_name, engine)))
+        Ok(found?.and_then(|lookup| lookup.into_template(py, template_name, engine, &[])))
     }
 
     impl GetTemplate for &FileSystemLoader {
@@ -581,7 +566,7 @@ mod tests {
             template_name: &str,
             engine: Gc<Engine>,
         ) -> Result<PyResult<Template>, LoaderError> {
-            let found = self.find_template(py, template_name, &engine);
+            let found = AppDirsLoader::find_template(py, template_name, &engine);
             compile(py, found, template_name, engine)
         }
     }
@@ -607,7 +592,7 @@ mod tests {
             Ok(self
                 .find_template(py, template_name, &engine)?
                 .and_then(|lookup| {
-                    let template = lookup.into_template(py, template_name, engine.clone())?;
+                    let template = lookup.into_template(py, template_name, engine.clone(), &[])?;
                     let path = template.loader_path.clone();
                     self.cache_template(py, template_name, &template, &path, &engine)?;
                     Ok(template)
@@ -640,8 +625,7 @@ mod tests {
 
         Python::attach(|py| {
             let engine = Gc::new(Engine::empty());
-            let loader =
-                FileSystemLoader::new(vec![PathBuf::from("tests/templates")], encoding_rs::UTF_8);
+            let loader = FileSystemLoader::new(vec![PathBuf::from("tests/templates")]);
             let template = loader
                 .get_template(py, "basic.txt", engine)
                 .unwrap()
@@ -662,8 +646,7 @@ mod tests {
 
         Python::attach(|py| {
             let engine = Gc::new(Engine::empty());
-            let loader =
-                FileSystemLoader::new(vec![PathBuf::from("tests/templates")], encoding_rs::UTF_8);
+            let loader = FileSystemLoader::new(vec![PathBuf::from("tests/templates")]);
             let error = loader.get_template(py, "missing.txt", engine).unwrap_err();
 
             let mut expected = std::env::current_dir().unwrap();
@@ -689,25 +672,13 @@ mod tests {
 
         Python::attach(|py| {
             let engine = Gc::new(Engine::empty());
-            let loader =
-                FileSystemLoader::new(vec![PathBuf::from("tests/templates")], encoding_rs::UTF_8);
+            let loader = FileSystemLoader::new(vec![PathBuf::from("tests/templates")]);
             let error = loader
                 .get_template(py, "invalid.txt", engine)
                 .unwrap()
                 .unwrap_err();
 
-            let mut expected = std::env::current_dir().unwrap();
-            #[cfg(not(windows))]
-            expected.push("tests/templates/invalid.txt");
-            #[cfg(windows)]
-            expected.push("tests\\templates\\invalid.txt");
-            assert_eq!(
-                error.to_string(),
-                format!(
-                    "UnicodeError: Could not open {} with UTF-8 encoding.",
-                    expected.display()
-                )
-            );
+            assert!(error.is_instance_of::<pyo3::exceptions::PyUnicodeDecodeError>(py));
         });
     }
 
@@ -730,8 +701,7 @@ mod tests {
             let engine = Gc::new(Engine::empty());
 
             // Create a FileSystemLoader for the CachedLoader
-            let filesystem_loader =
-                FileSystemLoader::new(vec![PathBuf::from("tests/templates")], encoding_rs::UTF_8);
+            let filesystem_loader = FileSystemLoader::new(vec![PathBuf::from("tests/templates")]);
 
             // Wrap the FileSystemLoader in a CachedLoader
             let mut cached_loader = CachedLoader::new(vec![Loader::FileSystem(filesystem_loader)]);
@@ -776,8 +746,7 @@ mod tests {
 
         Python::attach(|py| {
             let engine = Gc::new(Engine::empty());
-            let filesystem_loader =
-                FileSystemLoader::new(vec![PathBuf::from("tests/templates")], encoding_rs::UTF_8);
+            let filesystem_loader = FileSystemLoader::new(vec![PathBuf::from("tests/templates")]);
 
             let mut cached_loader = CachedLoader::new(vec![Loader::FileSystem(filesystem_loader)]);
             let error = cached_loader
@@ -816,8 +785,7 @@ mod tests {
 
         Python::attach(|py| {
             let engine = Gc::new(Engine::empty());
-            let filesystem_loader =
-                FileSystemLoader::new(vec![PathBuf::from("tests/templates")], encoding_rs::UTF_8);
+            let filesystem_loader = FileSystemLoader::new(vec![PathBuf::from("tests/templates")]);
 
             let mut cached_loader = CachedLoader::new(vec![Loader::FileSystem(filesystem_loader)]);
             let error = cached_loader
@@ -825,18 +793,7 @@ mod tests {
                 .unwrap()
                 .unwrap_err();
 
-            let mut expected = std::env::current_dir().unwrap();
-            #[cfg(not(windows))]
-            expected.push("tests/templates/invalid.txt");
-            #[cfg(windows)]
-            expected.push("tests\\templates\\invalid.txt");
-            assert_eq!(
-                error.to_string(),
-                format!(
-                    "UnicodeError: Could not open {} with UTF-8 encoding.",
-                    expected.display()
-                )
-            );
+            assert!(error.is_instance_of::<pyo3::exceptions::PyUnicodeDecodeError>(py));
         });
     }
 
@@ -892,7 +849,7 @@ mod tests {
             setup_django(py);
 
             let engine = Gc::new(Engine::empty());
-            let loader = AppDirsLoader::new(encoding_rs::UTF_8);
+            let loader = AppDirsLoader;
             let template = loader
                 .get_template(py, "basic.txt", engine)
                 .unwrap()
@@ -916,7 +873,7 @@ mod tests {
             setup_django(py);
 
             let engine = Gc::new(Engine::empty());
-            let loader = AppDirsLoader::new(encoding_rs::UTF_8);
+            let loader = AppDirsLoader;
             let error = loader.get_template(py, "missing.txt", engine).unwrap_err();
 
             let mut expected = std::env::current_dir().unwrap();
@@ -960,24 +917,13 @@ mod tests {
             setup_django(py);
 
             let engine = Gc::new(Engine::empty());
-            let loader = AppDirsLoader::new(encoding_rs::UTF_8);
+            let loader = AppDirsLoader;
             let error = loader
                 .get_template(py, "invalid.txt", engine)
                 .unwrap()
                 .unwrap_err();
 
-            let mut expected = std::env::current_dir().unwrap();
-            #[cfg(not(windows))]
-            expected.push("tests/templates/invalid.txt");
-            #[cfg(windows)]
-            expected.push("tests\\templates\\invalid.txt");
-            assert_eq!(
-                error.to_string(),
-                format!(
-                    "UnicodeError: Could not open {} with UTF-8 encoding.",
-                    expected.display()
-                )
-            );
+            assert!(error.is_instance_of::<pyo3::exceptions::PyUnicodeDecodeError>(py));
         });
     }
 

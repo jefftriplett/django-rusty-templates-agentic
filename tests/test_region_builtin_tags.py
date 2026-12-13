@@ -144,7 +144,10 @@ SOURCES = [
     # A language Django's node activates applies to the region inside it.
     "{% probe x %}{% language 'de' %}{% translate 'Yes' %}{{ count }}"
     "{% blocktranslate %}No{% endblocktranslate %}{% endlanguage %}{% translate 'Yes' %}",
-    # Tags that keep state between renders stay with Django.
+    # Independent cycles use the render context even inside a Django loop.
+    "{% probe x %}{% for n, text in pairs %}{% cycle 'a' 'b' %}{{ text }}{% endfor %}",
+    "{% probe x %}{% for row in rows %}{% cycle 'a' 'b' %}{% resetcycle %}{% endfor %}",
+    # Shared cycles and their resets keep the same Django state.
     "{% probe x %}{% for row in rows %}{% cycle 'a' 'b' as c %}{{ row.n }}"
     "{% cycle c %}{% endfor %}{% resetcycle %}{% cycle 'x' 'y' %}",
     "{% probe x %}{% for row in rows %}{% ifchanged row.n %}{{ row.n }}{% endifchanged %}"
@@ -166,6 +169,7 @@ def test_builtin_tags_beside_a_custom_tag(source, debug):
 
 
 NATIVE_SOURCE = (
+    "{% for row in rows %}{% cycle 'odd' 'even' %}{% endfor %}"
     "{% probe x %}{% with x=html %}{{ x }}{% endwith %}"
     "{% autoescape off %}{{ html }}{% endautoescape %}"
     "{% spaceless %}<p> {{ count }} </p> <i></i>{% endspaceless %}"
@@ -176,6 +180,7 @@ NATIVE_SOURCE = (
     "{% blocktranslate %}No {{ count }}{% endblocktranslate %}"
 )
 NATIVE_NODES = [
+    defaulttags.CycleNode,
     defaulttags.WithNode,
     defaulttags.AutoEscapeControlNode,
     defaulttags.SpacelessNode,
@@ -243,3 +248,26 @@ def test_context_after_an_error_inside_with_and_autoescape():
     # Django's autoescape node leaves the setting changed after an error.
     # Rust puts it back, as it does when it compiles the whole template.
     assert states == [False, True]
+
+
+@pytest.mark.parametrize("prefix", ["", "before "])
+def test_leading_load_avoids_duplicate_compilation(monkeypatch, prefix):
+    from django_rusty_templates.interop import NativeParser
+
+    # Exercise region compilation even when custom tags use the shared parser.
+    probe = sys.modules[MODULE].register.tags["probe"]
+    monkeypatch.setattr(probe, "rusty_requires_full_parser", True, raising=False)
+    probes = []
+    original = NativeParser.native_leaf_supported
+
+    def record(parser, source):
+        probes.append(source)
+        return original(parser, source)
+
+    monkeypatch.setattr(NativeParser, "native_leaf_supported", record)
+    source = prefix + LOAD + "{% probe count %}{{ html }}"
+    expected = (
+        DjangoEngine(libraries=LIBRARIES).from_string(source).render(Context(values()))
+    )
+    assert Engine(libraries=LIBRARIES).from_string(source).render(values()) == expected
+    assert probes == ([LOAD + LOAD] if prefix else [])

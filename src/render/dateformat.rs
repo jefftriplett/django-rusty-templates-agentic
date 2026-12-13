@@ -238,6 +238,7 @@ impl Names {
 pub struct DateCache {
     /// `get_format(name)` results; `None` when Django returned a non-string.
     formats: HashMap<String, Option<String>>,
+    unlocalized_formats: HashMap<String, Option<String>>,
     names: Names,
     timezone: Option<Py<PyAny>>,
 }
@@ -290,16 +291,22 @@ impl DateCache {
         value: &Bound<'py, PyAny>,
         format_name: &str,
         formatter: Formatter,
+        localized: bool,
     ) -> PyResult<Option<Formatted<'py>>> {
         let py = value.py();
         let Some(fields) = Fields::of(value)? else {
             return Ok(None);
         };
-        if !self.formats.contains_key(format_name) {
-            let format = super::l10n::date_format(py, format_name)?;
-            self.formats.insert(format_name.to_string(), format);
+        let formats = if localized {
+            &mut self.formats
+        } else {
+            &mut self.unlocalized_formats
+        };
+        if !formats.contains_key(format_name) {
+            let format = super::l10n::date_format(py, format_name, localized)?;
+            formats.insert(format_name.to_string(), format);
         }
-        let Some(format) = &self.formats[format_name] else {
+        let Some(format) = &formats[format_name] else {
             return Ok(None);
         };
         if let Some(formatted) = format_value(fields, value, format, formatter, &mut self.names)? {
@@ -311,6 +318,7 @@ impl DateCache {
                 DATEFORMAT_TIME_FORMAT.import(py, "django.utils.dateformat", "time_format")?
             }
         };
+        crate::fallbacks::record("helper", "dateformat");
         match django_format.call1((value, format)) {
             Ok(formatted) => Ok(Some(Formatted::Django(formatted))),
             Err(error)
@@ -484,6 +492,7 @@ fn zone_info<'py>(py: Python<'py>, name: &str) -> PyResult<Option<Bound<'py, PyA
 /// and anything left to Django, such as subclasses and other tzinfo types.
 pub fn localize_datetime(
     value: &Bound<'_, PyAny>,
+    use_l10n: Option<bool>,
     use_tz: Option<bool>,
     cache: &mut DateCache,
 ) -> PyResult<Option<String>> {
@@ -491,7 +500,13 @@ pub fn localize_datetime(
         return Ok(None);
     };
     let value = template_localtime(value.clone(), use_tz, cache)?;
-    format_localized(&value, format_name, formatter, cache)
+    format_localized(
+        &value,
+        format_name,
+        formatter,
+        cache,
+        use_l10n.unwrap_or(true),
+    )
 }
 
 /// `formats.localize(value, use_l10n=True)` for a date, time or datetime,
@@ -503,7 +518,7 @@ pub fn localize_date_value(
     let Some((format_name, formatter)) = date_kind(value)? else {
         return Ok(None);
     };
-    format_localized(value, format_name, formatter, cache)
+    format_localized(value, format_name, formatter, cache, true)
 }
 
 /// The format setting and formatter `localize` uses for a value.
@@ -525,12 +540,15 @@ fn format_localized(
     format_name: &'static str,
     formatter: Formatter,
     cache: &mut DateCache,
+    localized: bool,
 ) -> PyResult<Option<String>> {
-    Ok(match cache.format(value, format_name, formatter)? {
-        Some(Formatted::Native(formatted)) => Some(formatted),
-        Some(Formatted::Django(formatted)) => Some(formatted.str()?.to_cow()?.into_owned()),
-        None => None,
-    })
+    Ok(
+        match cache.format(value, format_name, formatter, localized)? {
+            Some(Formatted::Native(formatted)) => Some(formatted),
+            Some(Formatted::Django(formatted)) => Some(formatted.str()?.to_cow()?.into_owned()),
+            None => None,
+        },
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -1106,12 +1124,30 @@ pub fn format_localtime<'t, 'py>(
     context: &mut Context,
 ) -> PyResult<Content<'t, 'py>> {
     let py = django_filter.py();
-    if let Some(format_name) = format_name(format.as_ref(), formatter)?
+    let name = format_name(format.as_ref(), formatter)?;
+    // Django retries a failed format using the raw argument. A literal
+    // beginning with a missing field fails identically on both attempts.
+    // Keep custom objects, escaped literals and settings keys on their
+    // normal paths. DateFormat propagates TypeError for dates with times.
+    if let Some(first) = name.as_deref().and_then(|name| name.chars().next())
+        && ((value.is_exact_instance_of::<PyString>()
+            && ("aAfgGhHiPsu".contains(first)
+                || (formatter == Formatter::Date && "YymndjFM".contains(first))))
+            || (formatter == Formatter::Time
+                && value.is_exact_instance_of::<PyDate>()
+                && "aAfgGhHiPsu".contains(first)))
+        && !name
+            .as_deref()
+            .is_some_and(|name| name.ends_with("_FORMAT"))
+    {
+        return Ok("".as_content());
+    }
+    if let Some(format_name) = name
         && let Some(formatted) =
             context
                 .date_cache
                 .borrow_mut()
-                .format(&value, &format_name, formatter)?
+                .format(&value, &format_name, formatter, true)?
     {
         return Ok(match formatted {
             Formatted::Native(formatted) => Content::String(match context.autoescape {
@@ -1121,6 +1157,13 @@ pub fn format_localtime<'t, 'py>(
             Formatted::Django(formatted) => Content::Py(formatted),
         });
     }
+    crate::fallbacks::record(
+        "filter",
+        match formatter {
+            Formatter::Date => "date",
+            Formatter::Time => "time",
+        },
+    );
     let formatted = match format {
         Some(format) => django_filter.call1((value, format.to_py(py)))?,
         None => django_filter.call1((value,))?,

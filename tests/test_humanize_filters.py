@@ -302,3 +302,51 @@ def test_naturaltime_spans_use_the_languages_plural_forms(language):
     with time_machine.travel(NOW, tick=False), translation.override(language):
         django, rusty = render_both(source)
     assert rusty == django
+
+
+@pytest.mark.parametrize("localize", [True, False])
+@pytest.mark.parametrize(
+    "value", [-1234567, "1234567", "00123456", mark_safe("-123456<ok>"), "123456.1200"]
+)
+def test_explicit_intcomma(localize, value):
+    from django_rusty_templates import capture_fallbacks
+
+    source = "{% load humanize %}{{ value|intcomma:flag }}"
+    with translation.override("de"), capture_fallbacks() as report:
+        django, rusty = render_both(source, {"value": value, "flag": localize})
+    assert isinstance(django, str) and rusty == django
+    if not localize or value in (-1234567, "1234567", "00123456"):
+        assert "filter" not in report
+
+
+def test_frozen_clock_used_once_per_native_filter():
+    from django_rusty_templates import capture_fallbacks
+
+    calls = []
+
+    class Clock(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            calls.append(tz)
+            return NOW.astimezone(tz) if tz else NAIVE_NOW
+
+    source = "{% load humanize %}{{ second_ago|naturaltime }} {{ yesterday_date|naturalday }}"
+    with mock.patch.object(humanize, "datetime", Clock), capture_fallbacks() as report:
+        django, rusty = render_both(source)
+    assert isinstance(django, str) and rusty == django
+    assert len(calls) == 4
+    assert "filter" not in report
+
+
+@pytest.mark.parametrize(
+    "value", ["１２３４５６７", "-１２３４５６７.１２", "1234.00", "-1２3４5.67"]
+)
+@pytest.mark.parametrize("language", ["en", "de"])
+def test_intcomma_preserves_version_specific_digit_grouping(value, language):
+    from django_rusty_templates import capture_fallbacks
+
+    source = "{% load humanize %}{{ value|intcomma }}|{{ value|intcomma:False }}"
+    with translation.override(language), capture_fallbacks() as report:
+        django, rusty = render_both(source, {"value": value})
+    assert isinstance(django, str) and rusty == django
+    assert "filter" not in report

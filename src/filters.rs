@@ -9,6 +9,7 @@ use dtl_lexer::types::At;
 pub enum FilterType {
     Add(AddFilter),
     AddSlashes(AddSlashesFilter),
+    AdminUrl(DjangoFilter),
     Capfirst(CapfirstFilter),
     Center(CenterFilter),
     Cut(CutFilter),
@@ -364,7 +365,7 @@ pub struct GetDigitFilter {
     pub django: DjangoFilter,
 }
 
-/// Django's `phone2numeric`, computed natively for ASCII strings. Other
+/// Django's `phone2numeric`, computed natively for ASCII and selected Unicode strings. Other
 /// inputs call Django's filter.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Phone2numericFilter {
@@ -608,6 +609,7 @@ pub struct HumanizeFilter {
 /// Django-backed filters preserve Python protocol and escaping behavior.
 #[derive(Clone, Debug)]
 pub struct DjangoFilter {
+    pub name: &'static str,
     pub filter: Gc<Py<PyAny>>,
     pub argument: Option<Argument>,
 }

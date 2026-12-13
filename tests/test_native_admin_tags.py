@@ -16,7 +16,7 @@ from django.contrib.admin.templatetags import admin_list
 from django.template import Context, Engine as DjangoEngine, TemplateSyntaxError
 from django.test import override_settings
 
-from django_rusty_templates import Engine
+from django_rusty_templates import Engine, capture_fallbacks
 
 LIBRARIES = {
     "admin_list": "django.contrib.admin.templatetags.admin_list",
@@ -211,8 +211,11 @@ def test_get_admin_log(arguments, expected):
         "{% for entry in log %}{{ entry }},{% endfor %}"
     )
     context = {"log_entries": entries, "user": SimpleNamespace(pk=1)}
-    rusty, django_output = render_both(source, context)
+    with capture_fallbacks() as report:
+        rusty, django_output = render_both(source, context)
     assert rusty == django_output == expected
+    assert report["tag"] == {"get_admin_log": 1}
+    assert report["token_compiler"]["get_admin_log"] >= 1
 
 
 @pytest.mark.parametrize(
@@ -277,13 +280,15 @@ def test_get_flatpages(flatpages, arguments, expected):
     )
     context = {"prefix": "/p/", "user": SimpleNamespace(is_authenticated=True)}
     outputs = []
-    with override_settings(SITE_ID=7):
+    with override_settings(SITE_ID=7), capture_fallbacks() as report:
         for engine_class in (Engine, DjangoEngine):
             engine = engine_class(libraries=flatpages)
             if engine_class is Engine:
                 assert engine.explain_template(source)["mode"] == "native"
             outputs.append(engine.from_string(source).render(Context(context)))
     assert outputs[0] == outputs[1] == expected
+    assert report["tag"] == {"get_flatpages": 1}
+    assert report["token_compiler"]["get_flatpages"] >= 1
 
 
 @pytest.mark.skipif(
@@ -296,6 +301,12 @@ def test_contrib_admin_pages_compile_natively():
         dirs=[str(admin)],
         libraries={
             **LIBRARIES,
+            **(
+                {"admin_filters": "django.contrib.admin.templatetags.admin_filters"}
+                if django.VERSION >= (6, 1)
+                else {}
+            ),
+            "l10n": "django.templatetags.l10n",
             "admin_urls": "django.contrib.admin.templatetags.admin_urls",
             "i18n": "django.templatetags.i18n",
             "static": "django.templatetags.static",
@@ -304,3 +315,80 @@ def test_contrib_admin_pages_compile_natively():
     for name in ("change_form.html", "change_list.html", "index.html"):
         source = (admin / "admin" / name).read_text()
         assert rusty.explain_template(source, f"admin/{name}")["mode"] == "native"
+
+
+@pytest.mark.parametrize("autoescape", [True, False])
+@pytest.mark.parametrize("safe", [True, False])
+def test_admin_url_filters(autoescape, safe):
+    from django.utils.safestring import mark_safe
+
+    libraries = {"admin_urls": "django.contrib.admin.templatetags.admin_urls"}
+    source = (
+        "{% load admin_urls %}{{ opts|admin_urlname:action }}|"
+        "{{ key|admin_urlquote }}|{{ number|admin_urlquote }}"
+    )
+    key = "".join(map(chr, range(128))) + "東京"
+    data = {
+        "opts": SimpleNamespace(app_label="a&b", model_name="m<x>"),
+        "action": "a'b",
+        "key": mark_safe(key) if safe else key,
+        "number": 123,
+    }
+
+    def render(engine):
+        return (
+            engine(libraries=libraries)
+            .from_string(source)
+            .render(Context(data, autoescape=autoescape))
+        )
+
+    expected = render(DjangoEngine)
+    with capture_fallbacks() as report:
+        assert render(Engine) == expected
+    assert report == {"dispatch": {"filter": 3}}
+
+
+def test_custom_admin_url_filter_and_string_translation(monkeypatch):
+    from django.template import Library
+
+    class Key(str):
+        def translate(self, table):
+            return "translated <key>"
+
+    module = ModuleType("custom_admin_urls")
+    module.register = Library()
+
+    @module.register.filter
+    def admin_urlname(value, action):
+        return f"custom {action}"
+
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    libraries = {
+        "admin_urls": "django.contrib.admin.templatetags.admin_urls",
+        "custom": module.__name__,
+    }
+    source = "{% load admin_urls custom %}{{ key|admin_urlname:'x' }}|{{ key|admin_urlquote }}"
+    for engine in (DjangoEngine, Engine):
+        actual = (
+            engine(libraries=libraries)
+            .from_string(source)
+            .render(Context({"key": Key("x")}))
+        )
+        assert actual == "custom x|translated &lt;key&gt;"
+
+
+def test_non_string_admin_keys_stay_native():
+    from uuid import UUID
+
+    source = "{% load admin_urls %}{% for key in keys %}{{ key|admin_urlquote }}|{% endfor %}"
+    libraries = {"admin_urls": "django.contrib.admin.templatetags.admin_urls"}
+    data = {"keys": [UUID(int=1), None, False, 1.5, ("a/b", 2)]}
+    expected = (
+        DjangoEngine(libraries=libraries).from_string(source).render(Context(data))
+    )
+    with capture_fallbacks() as report:
+        assert (
+            Engine(libraries=libraries).from_string(source).render(Context(data))
+            == expected
+        )
+    assert report == {"dispatch": {"filter": len(data["keys"])}}
