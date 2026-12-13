@@ -43,8 +43,9 @@ impl Render for StockNode {
     ) -> RenderResult<'t> {
         let service = services(py)?;
         Ok(match self {
-            Self::Node(node) => {
+            Self::Node(name, node) => {
                 let py_context = super::tags::build_pycontext(py, context)?;
+                crate::fallbacks::record("tag", name);
                 let output = node
                     .0
                     .bind(py)

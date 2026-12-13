@@ -145,7 +145,10 @@ SOURCES = [
     # A language Django's node activates applies to the region inside it.
     "{% probe x %}{% language 'de' %}{% translate 'Yes' %}{{ count }}"
     "{% blocktranslate %}No{% endblocktranslate %}{% endlanguage %}{% translate 'Yes' %}",
-    # Tags that keep state between renders stay with Django.
+    # Independent cycles use the render context even inside a Django loop.
+    "{% probe x %}{% for n, text in pairs %}{% cycle 'a' 'b' %}{{ text }}{% endfor %}",
+    "{% probe x %}{% for row in rows %}{% cycle 'a' 'b' %}{% resetcycle %}{% endfor %}",
+    # Shared cycles and their resets keep the same Django state.
     "{% probe x %}{% for row in rows %}{% cycle 'a' 'b' as c %}{{ row.n }}"
     "{% cycle c %}{% endfor %}{% resetcycle %}{% cycle 'x' 'y' %}",
     "{% probe x %}{% for row in rows %}{% ifchanged row.n %}{{ row.n }}{% endifchanged %}"
@@ -167,6 +170,7 @@ def test_builtin_tags_beside_a_custom_tag(source, debug):
 
 
 NATIVE_SOURCE = (
+    "{% for row in rows %}{% cycle 'odd' 'even' %}{% endfor %}"
     "{% probe x %}{% with x=html %}{{ x }}{% endwith %}"
     "{% autoescape off %}{{ html }}{% endautoescape %}"
     "{% spaceless %}<p> {{ count }} </p> <i></i>{% endspaceless %}"
@@ -177,6 +181,7 @@ NATIVE_SOURCE = (
     "{% blocktranslate %}No {{ count }}{% endblocktranslate %}"
 )
 NATIVE_NODES = [
+    defaulttags.CycleNode,
     defaulttags.WithNode,
     defaulttags.AutoEscapeControlNode,
     defaulttags.SpacelessNode,

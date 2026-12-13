@@ -233,3 +233,131 @@ def test_library_filter_still_replaces_a_stock_one_after_an_isolated_tag():
     ]
     assert outputs[0] == "[opaque]custom(outer)OUTER"
     assert outputs[1] == outputs[0]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "{{ x }}{% firstof x as saved %}{{ saved }}",
+        "{% with x='inner' %}{{ x }}{% endwith %}{{ x }}",
+        "{% for row in rows %}{{ x }}{{ row.name }}{% endfor %}",
+    ],
+)
+def test_with_runs_on_native_scopes(body):
+    source = LOAD + "{% with x='local' %}" + body + "{% endwith %}{{ x }}{{ saved }}"
+    template = Engine(libraries=LIBRARIES).from_string(source)
+    baseline = Engine(libraries=LIBRARIES).from_string(LOAD)
+    expected = (
+        DjangoEngine(libraries=LIBRARIES).from_string(source).render(Context(values()))
+    )
+    output, calls = python_calls(lambda: template.render(values()), {"push"})
+    assert output == expected
+    assert calls == python_calls(lambda: baseline.render(values()), {"push"})[1]
+
+
+@pytest.mark.parametrize("inside", ["{% seen 'x' %}", "{% peek 'x' %}"])
+def test_with_keeps_observable_bindings_live(inside):
+    source = LOAD + "{% stash %}{% with x='local' %}" + inside + "{% endwith %}{{ x }}"
+    for engine in (DjangoEngine, Engine):
+        template = engine(libraries=LIBRARIES).from_string(source)
+        assert template.render(Context(values())) == "[opaque]localouter"
+        STASH.clear()
+
+
+def test_native_include_scopes_and_observable_children():
+    templates = {
+        "plain": "{{ x }}{% firstof x as name %}{{ name }}",
+        "observer": "{% load live %}{% seen 'x' %}",
+    }
+    options = {
+        "libraries": LIBRARIES,
+        "loaders": [("django.template.loaders.locmem.Loader", templates)],
+    }
+    source = LOAD + "{% include child with x='inside' %}|{{ x }}|{{ name }}"
+    compiled = Engine(**options).from_string(source)
+    baseline = Engine(**options).from_string(LOAD)
+    _, base = python_calls(lambda: baseline.render(values()), {"push"})
+    for child in templates:
+        data = dict(values(), child=child)
+        expected = DjangoEngine(**options).from_string(source).render(Context(data))
+        output, calls = python_calls(lambda: compiled.render(data), {"push"})
+        assert output == expected
+        if child == "plain":
+            assert calls == base
+        else:
+            assert len(calls) > len(base)
+
+
+def test_include_signal_sees_and_changes_bindings():
+    from django.test.signals import template_rendered
+
+    def receiver(template, context, **kwargs):
+        if template.name == "plain":
+            assert context["x"] == "inside"
+            context["x"] = "changed"
+
+    template = Engine(
+        libraries=LIBRARIES,
+        loaders=[("django.template.loaders.locmem.Loader", {"plain": "{{ x }}"})],
+    ).from_string(LOAD + "{% include 'plain' with x='inside' %}{{ x }}")
+    assert template.render(values()) == "[opaque]insideouter"
+    template_rendered.connect(receiver)
+    try:
+        assert template.render(values()) == "[opaque]changedouter"
+    finally:
+        template_rendered.disconnect(receiver)
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_long_output_runs_follow_context_changes(retained):
+    source = LOAD + ("{% stash %}" if retained else "") + "{{ x }}|" * 15
+    source += "{% firstof 'after' as x %}" + "{{ x }}|" * 15 + "{% seen 'x' %}"
+
+    def change():
+        if retained:
+            STASH["context"].autoescape = False
+        return "<x>"
+
+    for engine_class in (DjangoEngine, Engine):
+        STASH.clear()
+        template = engine_class(libraries=LIBRARIES).from_string(source)
+        data = {"x": change}
+        output = template.render(
+            Context(data) if engine_class is DjangoEngine else data
+        )
+        assert (
+            output
+            == "[opaque]"
+            + ("<x>|" if retained else "&lt;x&gt;|") * 15
+            + "after|" * 15
+            + "after"
+        )
+
+
+@pytest.mark.parametrize(
+    "child", ["{{ forloop.counter }}:{{ row.name }}", "{% load live %}{% seen 'row' %}"]
+)
+def test_warm_include_loop(child):
+    options = dict(
+        libraries=LIBRARIES,
+        loaders=[
+            (
+                "django.template.loaders.cached.Loader",
+                [("django.template.loaders.locmem.Loader", {"item": child})],
+            )
+        ],
+    )
+    source = (
+        LOAD
+        + "{% for row in rows %} {% include 'item' %}{{ row.kind }}{% empty %}empty{% endfor %}{{ row }}"
+    )
+    compiled = Engine(**options).from_string(source)
+    expected = DjangoEngine(**options).from_string(source).render(Context(values()))
+    assert compiled.render(values()) == expected
+    output, calls = python_calls(lambda: compiled.render(values()), {"push"})
+    assert output == expected
+    assert compiled.render({"rows": []}) == "[opaque]empty"
+    if "seen" in child:
+        assert len(calls) >= len(values()["rows"])
+    else:
+        assert len(calls) < len(values()["rows"])

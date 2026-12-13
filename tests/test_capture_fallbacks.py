@@ -148,3 +148,11 @@ def test_service_formatting_and_signal_exports():
     assert report["service"] == {"static_url": 1}
     assert report["format"] == {"render_value_in_context": 1}
     assert report["context"] == {"export": 1, "signal_export": 1}
+
+
+def test_debug_tag_records_django_render_even_when_debug_is_off():
+    with override_settings(DEBUG=False), capture_fallbacks() as report:
+        assert (
+            Engine().from_string("before{% debug %}after").render({}) == "beforeafter"
+        )
+    assert report == {"tag": {"debug": 1}}
