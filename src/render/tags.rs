@@ -1077,9 +1077,7 @@ impl Render for Tag {
             Self::QueryString(tag) => {
                 let mut args = build_args(py, template, context, &tag.args)?;
                 let kwargs = build_kwargs(py, template, context, &tag.kwargs)?;
-                if args.is_empty()
-                    && let Some(output) = native_querystring(py, context, kwargs.as_ref())?
-                {
+                if let Some(output) = native_querystring(py, context, &args, kwargs.as_ref())? {
                     return Ok(if let Some(target) = &tag.target_var {
                         context.insert(target.clone(), PyString::new(py, &output).into_any())?;
                         Cow::Borrowed("")
@@ -1957,7 +1955,8 @@ fn inclusion_values<'py>(
 /// One value for a query string key, or `None` when only Django's
 /// function knows how to handle it.
 fn query_value(value: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
-    if value.is_instance_of::<PyString>()
+    if value.is_exact_instance_of::<PyString>()
+        || super::filters::is_exact_safe_string(value)?
         || value.is_exact_instance_of::<PyInt>()
         || value.is_exact_instance_of::<PyFloat>()
         || value.is_exact_instance_of::<PyBool>()
@@ -1992,30 +1991,35 @@ fn is_utf8(encoding: &Bound<'_, PyAny>) -> bool {
         .is_ok_and(|name| matches!(name.to_ascii_lowercase().as_str(), "utf-8" | "utf8"))
 }
 
-/// Django's `{% querystring %}` without positional mappings: the request's
-/// `GET` updated with plain keyword values. `None` means Django's function
-/// must handle the call, which it then does with identical semantics.
-fn native_querystring(
-    py: Python<'_>,
+/// Encode exact dictionaries and QueryDicts. A custom mapping or iterable
+/// must reach Django before any user-defined iteration takes place.
+fn native_querystring<'py>(
+    py: Python<'py>,
     context: &Context,
-    kwargs: Option<&Bound<'_, PyDict>>,
+    args: &VecDeque<Bound<'py, PyAny>>,
+    kwargs: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<Option<String>> {
-    if context.formatting_context.is_some() {
+    let modern = context.django_series(py)? >= (6, 0);
+    if !modern
+        && (args.len() > 1 || kwargs.is_some_and(|kw| kw.contains("query_dict").unwrap_or(true)))
+    {
         return Ok(None);
     }
-    let Some(request) = &context.request else {
-        return Ok(None);
-    };
-    let Ok(get) = request.bind(py).getattr(intern!(py, "GET")) else {
-        return Ok(None);
+    let request_get = if args.is_empty() {
+        if context.formatting_context.is_some() {
+            return Ok(None);
+        }
+        let Some(request) = &context.request else {
+            return Ok(None);
+        };
+        let Ok(get) = request.bind(py).getattr(intern!(py, "GET")) else {
+            return Ok(None);
+        };
+        Some(get)
+    } else {
+        None
     };
     let query_dict = QUERY_DICT.import(py, "django.http", "QueryDict")?;
-    if !get.get_type().is(query_dict) || !is_utf8(&get.getattr(intern!(py, "encoding"))?) {
-        return Ok(None);
-    }
-    // Django 6.0 builds a fresh QueryDict, which uses DEFAULT_CHARSET and
-    // drops None from lists. Django 5.2 copies `GET` and keeps them.
-    let modern = context.django_series(py)? >= (6, 0);
     if modern
         && !is_utf8(
             &QUERY_SETTINGS
@@ -2051,31 +2055,44 @@ fn native_querystring(
         Ok(Some(values))
     };
     let mut params: Vec<(String, Vec<String>)> = Vec::new();
-    let get_dict = get.cast::<PyDict>()?;
-    for (key, values) in get_dict.iter() {
-        let Ok(key) = key.extract::<String>() else {
-            return Ok(None);
-        };
-        let Some(values) = list(&values)? else {
-            return Ok(None);
-        };
-        set(&mut params, key, values);
-    }
-    let get_empty = params.is_empty();
-    for (key, value) in kwargs.into_iter().flat_map(PyDictMethods::iter) {
-        let key: String = key.extract()?;
-        if value.is_none() {
-            params.retain(|(name, _)| *name != key);
-        } else if value.is_exact_instance_of::<PyList>() || value.is_exact_instance_of::<PyTuple>()
-        {
-            let Some(values) = list(&value)? else {
+    // Django 5.2 copies one QueryDict. Django 6+ merges mappings from
+    // left to right, then applies keyword changes. Keep insertion order.
+    let mut get_empty = true;
+    for mapping in request_get
+        .iter()
+        .chain(args)
+        .chain(kwargs.map(Bound::as_any))
+    {
+        let is_kwargs = kwargs.is_some_and(|kw| kw.is(mapping));
+        if mapping.get_type().is(query_dict) {
+            if !is_utf8(&mapping.getattr(intern!(py, "encoding"))?) {
                 return Ok(None);
-            };
-            set(&mut params, key, values);
-        } else if let Some(value) = query_value(&value)? {
-            set(&mut params, key, vec![value]);
-        } else {
+            }
+        } else if !mapping.is_exact_instance_of::<PyDict>() || (!modern && !is_kwargs) {
             return Ok(None);
+        }
+        for (key, value) in mapping.cast::<PyDict>()?.iter() {
+            if !key.is_exact_instance_of::<PyString>() {
+                return Ok(None);
+            }
+            let key = key.extract::<String>()?;
+            if value.is_none() {
+                params.retain(|(name, _)| *name != key);
+            } else if value.is_exact_instance_of::<PyList>()
+                || value.is_exact_instance_of::<PyTuple>()
+            {
+                let Some(values) = list(&value)? else {
+                    return Ok(None);
+                };
+                set(&mut params, key, values);
+            } else if let Some(value) = query_value(&value)? {
+                set(&mut params, key, vec![value]);
+            } else {
+                return Ok(None);
+            }
+        }
+        if !is_kwargs {
+            get_empty = params.is_empty();
         }
     }
     if !modern && params.is_empty() && get_empty {
