@@ -12,7 +12,12 @@ from django.template.defaulttags import load
 from django.template.loader_tags import BlockNode, ExtendsNode
 from django.template import Origin
 
-from .diagnostics import allows_multiline_tags, get_exception_info, make_lexer
+from .diagnostics import (
+    allows_multiline_tags,
+    annotate_syntax_error,
+    get_exception_info,
+    make_lexer,
+)
 
 
 # The `"isolated_tags": "auto"` engine option tries every custom compiler as
@@ -253,6 +258,7 @@ class CompilerParser(Parser):
                 error.template_debug = get_exception_info(
                     self.source, self.origin, error, error.token
                 )
+            annotate_syntax_error(error, self.origin)
             raise
         self.command_stack.pop()
         # delete_first_token() deliberately doesn't use next_token() in Django.
@@ -295,6 +301,7 @@ class CompilerParser(Parser):
                 error.template_debug = get_exception_info(
                     self.source, self.origin, error, error.token
                 )
+            annotate_syntax_error(error, self.origin)
             return error
         return native_error
 

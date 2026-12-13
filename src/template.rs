@@ -23,7 +23,7 @@ pub mod django_rusty_templates {
 
     use crate::error::{PyRenderError, RenderError};
     use crate::loaders::{
-        AppDirsLoader, CachedLoader, FileSystemLoader, Loader, LocMemLoader, Lookup,
+        AppDirsLoader, CachedLoader, ExternalLoader, FileSystemLoader, Loader, LocMemLoader, Lookup,
     };
     use crate::parse::{Fallback, Parser, PartialDefinition, Tag, TokenTree};
     use crate::render::types::{Context, PyContext};
@@ -181,13 +181,13 @@ pub mod django_rusty_templates {
             operation(loader_at(&mut loaders, &self.path))
         }
 
-        fn name(&self, py: Python<'_>) -> &'static str {
+        fn name(&self, py: Python<'_>) -> std::borrow::Cow<'static, str> {
             self.with_loader(py, |loader| match loader {
-                Loader::FileSystem(_) => "django.template.loaders.filesystem.Loader",
-                Loader::AppDirs(_) => "django.template.loaders.app_directories.Loader",
-                Loader::Cached(_) => "django.template.loaders.cached.Loader",
-                Loader::LocMem(_) => "django.template.loaders.locmem.Loader",
-                Loader::External(_) => "external.Loader",
+                Loader::FileSystem(_) => "django.template.loaders.filesystem.Loader".into(),
+                Loader::AppDirs(_) => "django.template.loaders.app_directories.Loader".into(),
+                Loader::Cached(_) => "django.template.loaders.cached.Loader".into(),
+                Loader::LocMem(_) => "django.template.loaders.locmem.Loader".into(),
+                Loader::External(loader) => loader.name.clone().into(),
             })
         }
     }
@@ -203,6 +203,47 @@ pub mod django_rusty_templates {
             other
                 .extract::<PyRef<'_, Self>>()
                 .is_ok_and(|other| self == &*other)
+        }
+
+        #[getter]
+        fn engine(&self) -> PyEngine {
+            PyEngine {
+                engine: self.engine.clone(),
+            }
+        }
+
+        #[getter]
+        fn has_external(&self, py: Python<'_>) -> bool {
+            self.with_loader(py, |loader| loader.has_external())
+        }
+
+        #[getter]
+        fn external(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+            let Some(loader) = self.with_loader(py, |loader| match loader {
+                Loader::External(loader) => Some(loader.clone_ref(py)),
+                _ => None,
+            }) else {
+                return Ok(None);
+            };
+            // A Python constructor may recursively load another template.
+            // Release the engine's lock before calling it.
+            let instance = loader.instance.get_or_try_init(py, || -> PyResult<_> {
+                let engine = self.engine().into_pyobject(py)?.into_any();
+                let args = std::iter::once(engine)
+                    .chain(loader.args.iter().map(|arg| arg.bind(py).clone()));
+                let args = PyTuple::new(py, args.collect::<Vec<_>>())?;
+                Ok(loader.class.bind(py).call1(args)?.unbind())
+            })?;
+            Ok(Some(instance.clone_ref(py)))
+        }
+
+        fn _origin(&self, name: String, template_name: String, source: Py<PyAny>) -> Origin {
+            Origin {
+                name,
+                template_name: Some(template_name),
+                loader: Some(self.clone()),
+                custom_source: Some(Gc::new(source)),
+            }
         }
 
         #[getter]
@@ -380,6 +421,11 @@ pub mod django_rusty_templates {
                     engine: self.engine.clone(),
                     template_name: Some(renderer.getattr("name")?.extract()?),
                     loader_path: loader.path[self.path.len()..].to_vec(),
+                    custom_source: origin
+                        .getattr("_native_origin")?
+                        .extract::<PyRef<'_, Origin>>()?
+                        .custom_source
+                        .clone(),
                     caches: TemplateCaches::default(),
                     python_renderer: Some(Gc::new(renderer.unbind())),
                 }
@@ -402,7 +448,12 @@ pub mod django_rusty_templates {
                 Lookup::Cached(template) => template,
                 // Compile without the loader lock, as the engine's `get_template` does.
                 source @ Lookup::Source { .. } => {
-                    let template = source.into_template(py, &template_name, self.engine.clone())?;
+                    let template = source.into_template(
+                        py,
+                        &template_name,
+                        self.engine.clone(),
+                        &self.path,
+                    )?;
                     self.with_loader(py, |loader| {
                         loader.cache_template(py, &template_name, &template, &self.engine)
                     })?;
@@ -439,6 +490,7 @@ pub mod django_rusty_templates {
                     name: name.clone(),
                     template_name: Some(name),
                     loader: Some(self.clone()),
+                    custom_source: None,
                 }]);
             }
             let join = py.import("django.utils._os")?.getattr("safe_join")?;
@@ -450,6 +502,7 @@ pub mod django_rusty_templates {
                         name: path.extract()?,
                         template_name: Some(name.clone()),
                         loader: Some(self.clone()),
+                        custom_source: None,
                     }),
                     Err(error)
                         if error.is_instance(
@@ -464,6 +517,16 @@ pub mod django_rusty_templates {
         }
 
         fn get_contents(&self, py: Python<'_>, origin: PyRef<'_, Origin>) -> PyResult<String> {
+            if let Some(instance) = self.external(py)? {
+                let source = origin
+                    .custom_source
+                    .as_ref()
+                    .ok_or_else(|| TemplateDoesNotExist::new_err(origin.name.clone()))?;
+                return instance
+                    .bind(py)
+                    .call_method1("get_contents", (source.bind(py),))?
+                    .extract();
+            }
             if let Some(contents) = self.with_loader(py, |loader| match loader {
                 Loader::LocMem(loader) => Some(loader.templates.get(&origin.name).cloned()),
                 _ => None,
@@ -489,6 +552,37 @@ pub mod django_rusty_templates {
         }
     }
 
+    enum CompileOrigin<'a> {
+        Unloaded,
+        Path(&'a [usize], &'a [usize]),
+        Loaded(&'a Origin),
+    }
+
+    impl CompileOrigin<'_> {
+        // Cached lookups keep a relative path. Only the Python compiler
+        // needs the full origin before insertion into the cache.
+        fn resolve(
+            self,
+            engine: &Gc<Engine>,
+            filename: Option<&Path>,
+            name: Option<&str>,
+        ) -> Option<Origin> {
+            match self {
+                Self::Loaded(origin) => Some(origin.clone()),
+                Self::Unloaded => None,
+                Self::Path(prefix, suffix) => Some(Origin {
+                    name: filename?.to_string_lossy().into_owned(),
+                    template_name: name.map(str::to_owned),
+                    loader: (!prefix.is_empty()).then(|| LoaderView {
+                        engine: engine.clone(),
+                        path: [prefix, suffix].concat(),
+                    }),
+                    custom_source: None,
+                }),
+            }
+        }
+    }
+
     #[derive(Clone)]
     #[pyclass(frozen, skip_from_py_object)]
     pub struct Origin {
@@ -496,8 +590,8 @@ pub mod django_rusty_templates {
         name: String,
         #[pyo3(get)]
         template_name: Option<String>,
-        #[pyo3(get)]
         loader: Option<LoaderView>,
+        custom_source: Option<Gc<Py<PyAny>>>,
     }
 
     impl Origin {
@@ -531,6 +625,7 @@ pub mod django_rusty_templates {
         }
 
         fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+            self.custom_source.trace(&visit)?;
             if let Some(loader) = &self.loader {
                 loader.engine.trace(&visit)?;
             }
@@ -550,10 +645,24 @@ pub mod django_rusty_templates {
             self.matches(other)
         }
         #[getter]
+        fn loader<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+            let Some(view) = &self.loader else {
+                return Ok(None);
+            };
+            let native = view.clone().into_pyobject(py)?.into_any();
+            // Use the same unlocked source lookup as engine.template_loaders.
+            if self.custom_source.is_some() {
+                return py
+                    .import("django_rusty_templates.loaders")?
+                    .call_method1("wrap_loader", (native,))
+                    .map(Some);
+            }
+            Ok(Some(native))
+        }
+
+        #[getter]
         fn loader_name(&self, py: Python<'_>) -> Option<String> {
-            self.loader
-                .as_ref()
-                .map(|loader| loader.name(py).to_string())
+            self.loader.as_ref().map(|view| view.name(py).into_owned())
         }
     }
 
@@ -656,14 +765,13 @@ pub mod django_rusty_templates {
             configuration.set_cause(loader.py(), Some(error));
             configuration
         })?;
-        let remaining_args = match items.next() {
-            Some(item) => item?,
-            None => {
-                return Err(ImproperlyConfigured::new_err(
-                    "Missing second element in tuple configuration",
-                ));
-            }
-        };
+        let remaining_args = items.collect::<PyResult<Vec<_>>>()?;
+        if remaining_args.is_empty() && !loader_path.contains('.') {
+            return Err(ImproperlyConfigured::new_err(
+                "Missing second element in tuple configuration",
+            ));
+        }
+        let remaining_args = PyTuple::new(loader.py(), remaining_args)?.into_any();
         Ok((loader_path, remaining_args))
     }
 
@@ -707,8 +815,15 @@ pub mod django_rusty_templates {
         args: Option<Bound<'_, PyAny>>,
         dirs: &Vec<PathBuf>,
     ) -> PyResult<Loader> {
+        fn first(args: Option<Bound<'_, PyAny>>) -> PyResult<Option<Bound<'_, PyAny>>> {
+            match args {
+                Some(args) if args.len()? > 0 => args.get_item(0).map(Some),
+                _ => Ok(None),
+            }
+        }
         match loader_path {
             "django.template.loaders.filesystem.Loader" => {
+                let args = first(args)?;
                 let uses_engine_dirs = args.is_none();
                 let paths = args
                     .map(|arg| {
@@ -727,7 +842,7 @@ pub mod django_rusty_templates {
             }
             "django.template.loaders.app_directories.Loader" => Ok(Loader::AppDirs(AppDirsLoader)),
             "django.template.loaders.locmem.Loader" => {
-                let templates = args
+                let templates = first(args)?
                     .map(|arg| arg.extract())
                     .transpose()?
                     .unwrap_or_default();
@@ -735,7 +850,7 @@ pub mod django_rusty_templates {
                 Ok(Loader::LocMem(LocMemLoader::new(templates)))
             }
             "django.template.loaders.cached.Loader" => {
-                let nested_loaders = args
+                let nested_loaders = first(args)?
                     .ok_or_else(|| {
                         ImproperlyConfigured::new_err(
                             "django.template.loaders.cached.Loader requires a list/tuple of loaders"
@@ -747,11 +862,43 @@ pub mod django_rusty_templates {
 
                 Ok(Loader::Cached(CachedLoader::new(nested_loaders)))
             }
-            // TODO: Return an `ExternalLoader` when it's fully implemented
-            unknown => Err(ImproperlyConfigured::new_err(format!(
-                "Invalid template loader class: {unknown}"
-            ))),
+            unknown => {
+                let class = py
+                    .import("django.utils.module_loading")?
+                    .getattr("import_string")?
+                    .call1((unknown,))
+                    .map_err(|cause| {
+                        let error = ImproperlyConfigured::new_err(format!(
+                            "Invalid template loader class: {unknown}"
+                        ));
+                        error.set_cause(py, Some(cause));
+                        error
+                    })?;
+                if !class.hasattr("get_template_sources")? || !class.hasattr("get_contents")? {
+                    return Err(ImproperlyConfigured::new_err(format!(
+                        "Invalid template loader class: {unknown}"
+                    )));
+                }
+                Ok(Loader::External(Gc::new_in(
+                    py,
+                    ExternalLoader {
+                        name: unknown.to_owned(),
+                        class: class.unbind(),
+                        args: args
+                            .map(|args| args.extract())
+                            .transpose()?
+                            .unwrap_or_default(),
+                        instance: GcOnceLock::new(),
+                    },
+                )))
+            }
         }
+    }
+
+    #[derive(Debug)]
+    enum SourceLookup {
+        Native,
+        PythonLoaders,
     }
 
     #[derive(Debug)]
@@ -761,6 +908,7 @@ pub mod django_rusty_templates {
         context_processors: Vec<String>,
         debug: AtomicBool,
         template_loaders: Mutex<Vec<Loader>>,
+        source_lookup: SourceLookup,
         string_if_invalid: String,
         pub file_charset: String,
         configuration: Option<Py<PyDict>>,
@@ -829,6 +977,9 @@ pub mod django_rusty_templates {
 
     fn trace_loaders(loaders: &[Loader], visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
         for loader in loaders {
+            if let Loader::External(external) = loader {
+                external.trace(visit)?;
+            }
             if let Loader::Cached(cached) = loader {
                 cached.cache_view.trace(visit)?;
                 for template in cached
@@ -900,6 +1051,7 @@ pub mod django_rusty_templates {
                 context_processors: Vec::new(),
                 debug: AtomicBool::new(false),
                 template_loaders: Mutex::new(Vec::new()),
+                source_lookup: SourceLookup::Native,
                 string_if_invalid: String::new(),
                 file_charset: "utf-8".to_string(),
                 configuration: None,
@@ -952,6 +1104,7 @@ pub mod django_rusty_templates {
                 template: Arc::from(renderer.getattr("source")?.extract::<String>()?),
                 template_name: Some(template_name.into_owned()),
                 loader_path: Vec::new(),
+                custom_source: None,
                 caches: TemplateCaches::default(),
                 python_renderer: Some(Gc::new(renderer.unbind())),
                 nodes: Gc::new(Vec::new()),
@@ -962,6 +1115,16 @@ pub mod django_rusty_templates {
                 owner_handle: OwnerHandle::default(),
                 engine,
             });
+        }
+        if matches!(engine.source_lookup, SourceLookup::PythonLoaders) {
+            // Use the same source walk as inheritance, outside the loader
+            // lock. It compiles natively and populates the cached loader.
+            let found = py
+                .import("django_rusty_templates.interop")?
+                .getattr("find_template")?
+                .call1((PyEngine { engine }, template_name.as_ref(), py.None(), true))?;
+            let template = found.get_item(0)?;
+            return Ok(template.extract::<PyRef<'_, Template>>()?.clone());
         }
         let mut tried = Vec::new();
         let mut loaders = engine
@@ -988,7 +1151,8 @@ pub mod django_rusty_templates {
         // from this engine, so the loaders must be unlocked while it runs.
         drop(loaders);
         if let Some((index, lookup)) = found {
-            let mut template = lookup.into_template(py, &template_name, engine.clone())?;
+            let mut template =
+                lookup.into_template(py, &template_name, engine.clone(), &[index])?;
             let mut loaders = engine
                 .template_loaders
                 .lock_py_attached(py)
@@ -1013,6 +1177,7 @@ pub mod django_rusty_templates {
                         name,
                         template_name: Some(template_name.clone()),
                         loader: None,
+                        custom_source: None,
                     },
                     reason,
                 )
@@ -1263,6 +1428,11 @@ pub mod django_rusty_templates {
                 app_dirs,
                 context_processors: processors,
                 debug: AtomicBool::new(debug),
+                source_lookup: if template_loaders.iter().any(Loader::has_external) {
+                    SourceLookup::PythonLoaders
+                } else {
+                    SourceLookup::Native
+                },
                 template_loaders: template_loaders.into(),
                 string_if_invalid,
                 file_charset,
@@ -1359,27 +1529,34 @@ pub mod django_rusty_templates {
                 .call1((slf, name, skip))
         }
 
+        #[pyo3(signature = (source, origin, name, native=false))]
         fn _compile_loaded_template<'py>(
             &self,
             py: Python<'py>,
             source: &str,
             origin: Bound<'py, PyAny>,
             name: &str,
+            native: bool,
         ) -> PyResult<Bound<'py, PyAny>> {
-            let mut template = Template::new(
+            let loader = origin.getattr("loader")?.getattr("_native")?;
+            let loader = loader.extract::<PyRef<'_, LoaderView>>()?;
+            let original = origin.getattr("_native_origin")?;
+            let original = original.extract::<PyRef<'_, Origin>>()?;
+            let mut template = Template::compile(
                 py,
                 source,
-                PathBuf::from(origin.getattr("name")?.extract::<String>()?),
-                name,
+                Some(PathBuf::from(&original.name)),
+                Some(name.to_owned()),
                 self.engine.clone(),
+                CompileOrigin::Loaded(&original),
             )?;
-            let loader = origin.getattr("loader")?.getattr("_native")?;
-            template
-                .loader_path
-                .clone_from(&loader.extract::<PyRef<'_, LoaderView>>()?.path);
+            template.custom_source.clone_from(&original.custom_source);
+            template.loader_path.clone_from(&loader.path);
             if let Some(renderer) = &template.python_renderer {
                 renderer.bind(py).call_method1("bind_origin", (origin,))?;
-                return Ok(renderer.bind(py).clone());
+                if !native {
+                    return Ok(renderer.bind(py).clone());
+                }
             }
             template.into_pyobject(py).map(Bound::into_any)
         }
@@ -1542,6 +1719,7 @@ pub mod django_rusty_templates {
                 nodes: Gc::new(nodes),
                 engine: self.engine.clone(),
                 loader_path: Vec::new(),
+                custom_source: None,
                 caches: TemplateCaches::default(),
                 python_renderer: None,
                 has_inheritance: false,
@@ -1612,7 +1790,14 @@ pub mod django_rusty_templates {
             filename: Option<PathBuf>,
             template_name: Option<String>,
         ) -> PyResult<Template> {
-            Template::compile(py, source, filename, template_name, self.engine.clone())
+            Template::compile(
+                py,
+                source,
+                filename,
+                template_name,
+                self.engine.clone(),
+                CompileOrigin::Unloaded,
+            )
         }
 
         /// Render the template specified by `template_name` with the given context.
@@ -1994,6 +2179,7 @@ pub mod django_rusty_templates {
         pub engine: Gc<Engine>,
         pub template_name: Option<String>,
         pub loader_path: Vec<usize>,
+        custom_source: Option<Gc<Py<PyAny>>>,
         caches: TemplateCaches,
         has_inheritance: bool,
         has_python_callbacks: bool,
@@ -2013,6 +2199,7 @@ pub mod django_rusty_templates {
             self.engine.trace(visit)?;
             self.nodes.trace(visit)?;
             self.caches.trace(visit)?;
+            self.custom_source.trace(visit)?;
             self.python_renderer.trace(visit)?;
             self.owner_handle.trace(visit)
         }
@@ -2088,6 +2275,7 @@ pub mod django_rusty_templates {
             filename: Option<PathBuf>,
             template_name: Option<String>,
             engine: Gc<Engine>,
+            compile_origin: CompileOrigin<'_>,
         ) -> PyResult<Self> {
             let mut parser = Parser::new(
                 py,
@@ -2106,6 +2294,11 @@ pub mod django_rusty_templates {
                     if error.fallback() == Fallback::Django =>
                 {
                     crate::fallbacks::record("parser", "django");
+                    let origin = compile_origin.resolve(
+                        &engine,
+                        filename.as_deref(),
+                        template_name.as_deref(),
+                    );
                     python_renderer = Some(Gc::new(
                         py.import("django_rusty_templates.interop")?
                             .getattr("compile_template")?
@@ -2118,6 +2311,7 @@ pub mod django_rusty_templates {
                                     .as_ref()
                                     .map(|path| path.to_string_lossy().into_owned()),
                                 template_name.as_deref(),
+                                origin,
                             ))?
                             .unbind(),
                     ));
@@ -2164,6 +2358,7 @@ pub mod django_rusty_templates {
                 filename,
                 template_name,
                 loader_path: Vec::new(),
+                custom_source: None,
                 caches: TemplateCaches::new(partial_data),
                 python_renderer,
                 has_inheritance: Self::nodes_have_inheritance(&nodes),
@@ -2182,6 +2377,7 @@ pub mod django_rusty_templates {
             filename: PathBuf,
             template_name: &str,
             engine: Gc<Engine>,
+            loader_path: (&[usize], &[usize]),
         ) -> PyResult<Self> {
             Self::compile(
                 py,
@@ -2189,6 +2385,7 @@ pub mod django_rusty_templates {
                 Some(filename),
                 Some(template_name.to_string()),
                 engine,
+                CompileOrigin::Path(loader_path.0, loader_path.1),
             )
         }
 
@@ -2197,7 +2394,7 @@ pub mod django_rusty_templates {
             template: String,
             engine: Gc<Engine>,
         ) -> PyResult<Self> {
-            Self::compile(py, &template, None, None, engine)
+            Self::compile(py, &template, None, None, engine, CompileOrigin::Unloaded)
         }
 
         pub fn render(&self, py: Python<'_>, context: &mut Context) -> RenderResult<'_> {
@@ -2924,6 +3121,7 @@ pub mod django_rusty_templates {
                     |filename| filename.to_string_lossy().to_string(),
                 ),
                 template_name: self.template_name.clone(),
+                custom_source: self.custom_source.clone(),
                 loader: if self.loader_path.is_empty() {
                     None
                 } else {
@@ -3379,8 +3577,15 @@ mod tests {
             let engine = Gc::new(Engine::empty());
             let template_string = std::fs::read_to_string(&filename).unwrap();
             let error = temp_env::with_var("NO_COLOR", Some("1"), || {
-                Template::new(py, &template_string, filename, "parse_error.txt", engine)
-                    .unwrap_err()
+                Template::new(
+                    py,
+                    &template_string,
+                    filename,
+                    "parse_error.txt",
+                    engine,
+                    (&[], &[]),
+                )
+                .unwrap_err()
             });
 
             let error_string = format!(

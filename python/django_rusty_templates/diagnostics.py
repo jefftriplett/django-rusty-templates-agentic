@@ -5,7 +5,8 @@ import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
-from django.template import Context
+from django import VERSION
+from django.template import Context, TemplateSyntaxError
 from django.template.base import (
     DebugLexer,
     Lexer,
@@ -22,6 +23,18 @@ from django.urls import reverse
 _LEXER_TAKES_MULTILINE = (
     "allow_multiline_tags" in inspect.signature(Lexer.__init__).parameters
 )
+
+
+def annotate_syntax_error(error, origin):
+    """Match Django 6's Template.compile_nodelist after debug info is collected."""
+    if (
+        VERSION >= (6, 0)
+        and isinstance(error, TemplateSyntaxError)
+        and origin.name != "<unknown source>"
+        and error.args
+    ):
+        error.raw_error_message = error.args[0]
+        error.args = (f"Template: {origin.name}, {error.args[0]}", *error.args[1:])
 
 
 def make_lexer(source, debug=True, allow_multiline_tags=True):
