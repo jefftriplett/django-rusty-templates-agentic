@@ -1569,6 +1569,24 @@ def test_active_language_follows_language_code_setting(settings):
     assert first[0] != second[0]
 
 
+def test_default_language_change_during_render(settings):
+    def switch():
+        settings.LANGUAGE_CODE = "de"
+        return ""
+
+    source = "{{ n|floatformat:2 }}{{ switch }}|{{ n|floatformat:2 }}"
+    with translation.override("en"):
+        for name in ("django", "rusty"):
+            translation.deactivate()
+            settings.LANGUAGE_CODE = "en"
+            assert (
+                engines[name]
+                .from_string(source)
+                .render({"n": 123.456, "switch": switch})
+                == "123.46|123,46"
+            )
+
+
 def test_active_language_in_other_threads():
     import threading
 
