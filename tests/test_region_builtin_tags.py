@@ -249,3 +249,23 @@ def test_context_after_an_error_inside_with_and_autoescape():
     # Django's autoescape node leaves the setting changed after an error.
     # Rust puts it back, as it does when it compiles the whole template.
     assert states == [False, True]
+
+
+@pytest.mark.parametrize("prefix", ["", "before "])
+def test_leading_load_avoids_duplicate_compilation(monkeypatch, prefix):
+    from django_rusty_templates.interop import NativeParser
+
+    probes = []
+    original = NativeParser.native_leaf_supported
+
+    def record(parser, source):
+        probes.append(source)
+        return original(parser, source)
+
+    monkeypatch.setattr(NativeParser, "native_leaf_supported", record)
+    source = prefix + LOAD + "{% probe count %}{{ html }}"
+    expected = (
+        DjangoEngine(libraries=LIBRARIES).from_string(source).render(Context(values()))
+    )
+    assert Engine(libraries=LIBRARIES).from_string(source).render(values()) == expected
+    assert probes == ([LOAD + LOAD] if prefix else [])
