@@ -554,7 +554,7 @@ pub mod django_rusty_templates {
     }
 
     #[derive(Clone, Copy)]
-    pub(crate) enum CompileOrigin<'a> {
+    pub enum CompileOrigin<'a> {
         Unloaded,
         Path(&'a [usize], &'a [usize]),
         Loaded(&'a Origin),
