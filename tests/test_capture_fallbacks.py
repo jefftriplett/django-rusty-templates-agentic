@@ -72,19 +72,17 @@ def test_custom_callbacks_are_not_parser_or_filter_fallbacks():
     assert "filter" not in report
 
 
-@pytest.mark.parametrize("auto", [False, True])
-def test_parser_and_isolated_compiler(auto):
-    engine = Engine(libraries=LIBRARIES, isolated_tags="auto" if auto else None)
+def test_custom_compiler_on_shared_parser():
+    engine = Engine(libraries=LIBRARIES)
     source = "{% load audit %}{{ x|upper }}{% mark %}"
     with capture_fallbacks() as compile_report:
         engine.explain_template(source)
         template = engine.from_string(source)
     with capture_fallbacks() as render_report:
         assert template.render({"x": "hi"}) == "HI!"
-    assert compile_report == {"parser": {"isolated_compiler" if auto else "django": 1}}
+    assert compile_report == {"parser": {"custom_compiler": 1}}
     assert "parser" not in render_report
-    if auto:
-        assert render_report["callback"]["python_node"] == 1
+    assert render_report["callback"]["python_node"] == 1
 
 
 def test_nested_scopes_include_child_templates_and_stop_after_errors():

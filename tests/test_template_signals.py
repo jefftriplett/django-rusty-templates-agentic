@@ -215,7 +215,12 @@ def test_first_context_snapshot_inside_loop_restores_missing_variables(monkeypat
         def render(self, context):
             return ""
 
-    library.register.tag("snapshot", lambda parser, token: EmptyNode())
+    def snapshot(parser, token):
+        return EmptyNode()
+
+    # Ask for Django's parser, which is the fallback this test is about.
+    snapshot.rusty_requires_full_parser = True
+    library.register.tag("snapshot", snapshot)
     monkeypatch.setitem(sys.modules, library.__name__, library)
     # Disable native signaling so the first Python snapshot is made for a
     # fallback child after the loop variable has already entered its scope.

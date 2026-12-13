@@ -5,7 +5,6 @@ import pytest
 from django.template import Context, Engine as DjangoEngine, Library, Node
 
 from django_rusty_templates import Engine
-from django_rusty_templates.interop import NativeRegionNode
 
 
 @pytest.fixture
@@ -54,7 +53,7 @@ def test_debug_inherited_components_render_native_regions(mixed_options, cached)
     for _ in range(2):
         template = engine.get_template("child.html")
         assert template.render(Context(values)) == expected
-        assert template.nodelist.rendering_nodes.get_nodes_by_type(NativeRegionNode)
+        assert template._is_native
 
 
 @pytest.mark.parametrize("cached", [False, True])

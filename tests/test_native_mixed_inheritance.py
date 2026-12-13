@@ -11,7 +11,7 @@ from django_rusty_templates import Engine
 @pytest.mark.parametrize("debug", [False, True])
 @pytest.mark.parametrize("dynamic", [False, True])
 @pytest.mark.parametrize("cached", [False, True])
-def test_python_child_does_not_parse_native_ancestors(
+def test_child_with_custom_tag_is_not_parsed_by_django(
     monkeypatch, debug, dynamic, cached
 ):
     module = ModuleType("rusty_inheritance_marker")
@@ -69,4 +69,5 @@ def test_python_child_does_not_parse_native_ancestors(
         assert len(context.dicts) == depth
         assert context.template is None
         assert "block" not in context
-    assert calls
+    # Rust parses the child too, so Django's parser parses nothing.
+    assert calls == []

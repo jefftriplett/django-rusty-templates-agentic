@@ -9,6 +9,7 @@ from django.template.base import Parser
 
 from django_rusty_templates import Engine
 from django_rusty_templates import interop
+from django_rusty_templates.compiler import CompilerParser
 
 
 class CaptureNode(Node):
@@ -71,13 +72,17 @@ def test_native_outer_parse_preserves_scopes_and_node_identity(
     expected = reference.render(expected_context)
     calls.clear()
     parse_spans = []
-    original = Parser.parse
+    original = CompilerParser.parse
 
     def record(parser, parse_until=None):
         parse_spans.append((parse_until, parser.tokens[-1].lineno))
         return original(parser, parse_until)
 
-    monkeypatch.setattr(Parser, "parse", record)
+    # The compiler's `parser.parse()` is answered by Rust, not Django's parser.
+    monkeypatch.setattr(CompilerParser, "parse", record)
+    monkeypatch.setattr(
+        Parser, "parse", lambda *args: pytest.fail("Django's parser parsed a body")
+    )
     monkeypatch.setattr(
         interop,
         "compile_template",
@@ -188,7 +193,7 @@ def test_shared_state_tags_outside_the_body_stay_native(
 
 
 @pytest.mark.parametrize("shared", SHARED_STATE_TAGS)
-def test_shared_state_tags_inside_the_body_use_django(libraries, monkeypatch, shared):
+def test_shared_state_tags_inside_the_body_stay_native(libraries, monkeypatch, shared):
     _, modules, calls = libraries
     entries = record_fallbacks(monkeypatch)
     source = (
@@ -198,9 +203,11 @@ def test_shared_state_tags_inside_the_body_use_django(libraries, monkeypatch, sh
     )
     template = Engine(libraries=modules).from_string(source)
     expected = DjangoEngine(libraries=modules).from_string(source)
-    # The native attempt ran the compiler before finding the shared tag.
-    assert len(entries) == 1
-    assert len(calls) == 3
+    # Rust parses the body, so the tag shares the template's own state and
+    # the compiler runs once for each engine.
+    assert entries == []
+    assert len(calls) == 2
+    assert template._is_native
     assert template.render(Context({"value": "ok"})) == expected.render(
         Context({"value": "ok"})
     )
@@ -544,13 +551,13 @@ def test_opted_in_compiler_mixes_with_native_stock_tags(libraries, monkeypatch, 
     )
     calls.clear()
     spans = []
-    original = Parser.parse
+    original = CompilerParser.parse
 
     def record(parser, parse_until=None):
         spans.append(parse_until)
         return original(parser, parse_until)
 
-    monkeypatch.setattr(Parser, "parse", record)
+    monkeypatch.setattr(CompilerParser, "parse", record)
     monkeypatch.setattr(
         interop, "compile_template", lambda *args: pytest.fail("fallback")
     )
@@ -577,8 +584,7 @@ def test_unannotated_compile_func_name_does_not_bypass_preflight(libraries):
     assert template.render(Context({"value": "ok"})) == "1:oklegacy"
 
 
-def test_dynamic_unannotated_replacement_reports_contract_error_once(libraries):
-    from django.template import TemplateSyntaxError
+def test_compiler_registered_by_a_compiler_is_used(libraries):
     from django.template.base import TextNode
 
     library, modules, _ = libraries
@@ -590,14 +596,13 @@ def test_dynamic_unannotated_replacement_reports_contract_error_once(libraries):
         parser.tags["late"] = lambda parser, token: TextNode("late")
         return TextNode("")
 
-    replace.rusty_isolated_compiler = True
-    with pytest.raises(
-        TemplateSyntaxError, match="registered a compiler requiring the full parser"
-    ):
-        Engine(libraries=modules).from_string(
-            "{% load custom %}{% replace %}{% late %}"
-        )
+    source = "{% load custom %}{% replace %}{% late %}"
+    expected = DjangoEngine(libraries=modules).from_string(source).render(Context())
+    calls.clear()
+    template = Engine(libraries=modules).from_string(source)
+    assert template.render(Context()) == expected == "late"
     assert len(calls) == 1
+    assert template._is_native
 
 
 class ReadOnlyControlFlow(BaseException):

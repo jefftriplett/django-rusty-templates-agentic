@@ -8,11 +8,10 @@ from django.template.library import InclusionNode, SimpleNode
 from django.template.loader_tags import IncludeNode
 
 from django_rusty_templates import Engine
-from django_rusty_templates.interop import NativeRegionNode
 
 
 @pytest.mark.parametrize("cached", [True, False])
-def test_mixed_components_use_one_region_and_native_control_flow(monkeypatch, cached):
+def test_mixed_components_render_native_control_flow(monkeypatch, cached):
     module = ModuleType("rusty_component_region_tests")
     module.register = Library()
     monkeypatch.setitem(sys.modules, module.__name__, module)
@@ -74,18 +73,11 @@ def test_mixed_components_use_one_region_and_native_control_flow(monkeypatch, ca
 
     for node_type in [ForNode, IfNode, SimpleNode, InclusionNode, IncludeNode, URLNode]:
         monkeypatch.setattr(node_type, "render", unexpected)
-    calls = []
-    original = NativeRegionNode.render
-
-    def counted(self, context):
-        calls.append(self)
-        return original(self, context)
-
-    monkeypatch.setattr(NativeRegionNode, "render", counted)
     context = Context(values)
     monkeypatch.setattr(Context, "_reset_dicts", unexpected)
     assert template.render(context) == expected
-    assert len(calls) == 1
+    # Rust compiled the whole template: there are no Python regions to count.
+    assert template._is_native
 
 
 def test_opaque_compiler_consumed_span_and_lookahead(monkeypatch):
@@ -178,4 +170,4 @@ def test_public_nodelist_preserves_custom_node_indexing(monkeypatch):
         libraries={"components": module.__name__}, debug=False
     ).from_string("{% load components %}{% component %}")
     assert template.nodelist[1].fragment_name == "component"
-    assert len(template.nodelist.rendering_nodes) == 1
+    assert template._is_native

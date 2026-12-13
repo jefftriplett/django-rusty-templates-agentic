@@ -13,7 +13,6 @@ from django.templatetags import i18n, static
 from django.utils import translation
 
 from django_rusty_templates import Engine
-from django_rusty_templates.interop import NativeRegionNode
 
 MODULE = "rusty_region_builtin_tags"
 LIBRARIES = {
@@ -215,7 +214,7 @@ def test_rust_renders_the_builtin_tags(monkeypatch):
     nodes = template.nodelist
     for node_class in NATIVE_NODES:
         assert nodes.get_nodes_by_type(node_class)
-    assert len(nodes.rendering_nodes.get_nodes_by_type(NativeRegionNode)) == 1
+    assert template._is_native
 
 
 def test_replaced_builtin_stays_a_python_node():
@@ -255,6 +254,9 @@ def test_context_after_an_error_inside_with_and_autoescape():
 def test_leading_load_avoids_duplicate_compilation(monkeypatch, prefix):
     from django_rusty_templates.interop import NativeParser
 
+    # Exercise region compilation even when custom tags use the shared parser.
+    probe = sys.modules[MODULE].register.tags["probe"]
+    monkeypatch.setattr(probe, "rusty_requires_full_parser", True, raising=False)
     probes = []
     original = NativeParser.native_leaf_supported
 
