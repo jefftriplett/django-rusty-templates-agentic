@@ -293,3 +293,41 @@ def test_compiler_reads_from_selected_loader(calls, cached):
     for _ in range(2):
         assert engine.get_template("page.html").render({}) == expected == f"[{source}:]"
     assert engine.from_string(source).render({}) == "[none:]"
+
+
+def test_nested_compilation_cannot_consume_another_parsers_body():
+    engine = Engine(libraries=LIBRARIES)
+    saved = []
+
+    def inner(parser, token):
+        # Both compilers are on this thread. The outer parser must not
+        # advance the inner template's lexer.
+        outer = saved[0]
+        assert outer.engine._compile_body(outer, 0, ["endinner"]) is None
+        return EchoNode("inner", body(parser, "inner"))
+
+    def outer(parser, token):
+        saved.append(parser)
+        nested = engine.from_string("{% load auto %}{% inner %}nested{% endinner %}")
+        assert nested.render({}) == "[inner:nested]"
+        with pytest.raises(TemplateSyntaxError):
+            engine.from_string("{% load auto %}{% broken %}")
+        return EchoNode("outer", body(parser, "outer"))
+
+    register = sys.modules[MODULE].register
+    register.tag("inner", inner)
+    register.tag("outer", outer)
+    template = engine.from_string("{% load auto %}{% outer %}{{ x }}{% endouter %}")
+    assert template.render({"x": "restored"}) == "[outer:restored]"
+    assert saved[0].engine._compile_body(saved[0], 0, ["endouter"]) is None
+
+
+def test_edited_sources_outlive_compilation():
+    engine = Engine(libraries=LIBRARIES)
+    source = "{% load auto %}é{% rewrite %}old{% rewrite %}x{{ row }}"
+    templates = [engine.from_string(source) for _ in range(12)]
+    for index, template in enumerate(templates):
+        assert (
+            template.render({"row": index})
+            == f"é[rewrite:]rewritten[rewrite:]rewritten{index}"
+        )

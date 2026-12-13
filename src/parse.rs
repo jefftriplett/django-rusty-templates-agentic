@@ -271,26 +271,23 @@ pub enum Source {
     InteropRegion,
 }
 
-thread_local! {
-    /// The parser whose custom compiler is running on this thread.
-    static ACTIVE_PARSER: std::cell::Cell<*mut ()> =
-        const { std::cell::Cell::new(std::ptr::null_mut()) };
-}
+type ParsedBody = (Vec<TokenTree>, At, String);
+type BodyCallback<'a> = dyn Fn(&Bound<'_, PyAny>, usize, &[String]) -> Option<ParsedBody> + 'a;
 
-/// `parser.parse(until)` of the custom compiler now running,
-/// answered by the parser that called it. Returns the nodes, where the end
-/// tag starts, and the template source the nodes index into.
-pub fn active_parse_body(start: usize, until: &[String]) -> Option<(Vec<TokenTree>, At, String)> {
-    let pointer = ACTIVE_PARSER.get();
-    if pointer.is_null() {
+// Python may synchronously request a body while compiling a custom tag.
+// The scoped callback borrows the parser only for that call. Nested compilers
+// install their own callback and restore the previous one even on unwind.
+scoped_tls_hkt::scoped_thread_local!(static BODY_CALLBACK: for<'a> &'a BodyCallback<'a>);
+
+pub fn active_parse_body(
+    owner: &Bound<'_, PyAny>,
+    start: usize,
+    until: &[String],
+) -> Option<ParsedBody> {
+    if !BODY_CALLBACK.is_set() {
         return None;
     }
-    // SAFETY: `with_active` set the pointer from a live `&mut Parser` that is
-    // not used again until its call returns, and this runs inside that call
-    // on the same thread.
-    let parser = unsafe { &mut *pointer.cast::<Parser<'static, 'static>>() };
-    let (nodes, end) = parser.parse_body(start, until).ok()?;
-    Some((nodes, end, parser.template.0.to_string()))
+    BODY_CALLBACK.with(|parse| parse(owner, start, until))
 }
 
 #[expect(
@@ -301,6 +298,7 @@ pub struct Parser<'t, 'py> {
     py: Python<'py>,
     template: TemplateString<'t>,
     lexer: Lexer<'t>,
+    edited_sources: Option<&'t bumpalo::Bump>,
     engine: Gc<Engine>,
     origin: Option<&'t str>,
     external_tags: HashMap<String, TagContext<'py>>,
@@ -346,6 +344,7 @@ impl<'t, 'py> Parser<'t, 'py> {
         Self {
             py,
             template,
+            edited_sources: None,
             lexer: Lexer::new(template)
                 .with_modern_raw_blocks(engine.django_series >= (6, 2))
                 .with_multiline_tags(engine.multiline_tags()),
@@ -390,6 +389,7 @@ impl<'t, 'py> Parser<'t, 'py> {
         Self {
             py,
             template,
+            edited_sources: None,
             lexer: Lexer::new(template)
                 .with_modern_raw_blocks(engine.django_series >= (6, 2))
                 .with_multiline_tags(engine.multiline_tags()),
@@ -475,14 +475,26 @@ impl<'t, 'py> Parser<'t, 'py> {
         self.parse_nodes()
     }
 
-    /// go on parsing `source`, which matches the template up to
-    /// where a compiler stopped. Leaked: a real version would own it.
-    pub(crate) fn replace_source(&mut self, source: String) {
-        let source: &'t str = Box::leak(source.into_boxed_str());
+    /// Keep earlier spans valid while nested tags finish parsing. The caller
+    /// owns the arena and drops it after copying the final source into Template.
+    pub fn parse_with_edits(
+        &mut self,
+        sources: &'t bumpalo::Bump,
+    ) -> Result<Vec<TokenTree>, PyParseError> {
+        self.edited_sources = Some(sources);
+        self.parse()
+    }
+
+    pub(crate) fn replace_source(&mut self, source: &str) -> Result<(), PyParseError> {
+        let source = self
+            .edited_sources
+            .ok_or(Unimplemented::FullyCustomTag)?
+            .alloc_str(source);
         self.template = TemplateString(source);
         self.lexer = Lexer::new(self.template)
             .with_modern_raw_blocks(self.engine.django_series >= (6, 2))
             .with_multiline_tags(self.engine.multiline_tags());
+        Ok(())
     }
 
     /// The template as parsed, which a compiler may have changed.
@@ -509,13 +521,17 @@ impl<'t, 'py> Parser<'t, 'py> {
         )))))
     }
 
-    /// run `call`, which may call back into this parser through
-    /// [`active_parse_body`], with this parser as the active one.
     pub(crate) fn with_active<R>(&mut self, call: impl FnOnce() -> R) -> R {
-        let previous = ACTIVE_PARSER.replace(std::ptr::from_mut(self).cast());
-        let result = call();
-        ACTIVE_PARSER.set(previous);
-        result
+        let parser = RefCell::new(self);
+        let parse = |owner: &Bound<'_, PyAny>, start: usize, until: &[String]| {
+            let mut parser = parser.try_borrow_mut().ok()?;
+            if !parser.compiler_parser.as_ref()?.bind(parser.py).is(owner) {
+                return None;
+            }
+            let (nodes, end) = parser.parse_body(start, until).ok()?;
+            Some((nodes, end, parser.template.0.to_owned()))
+        };
+        BODY_CALLBACK.set(&parse, call)
     }
 
     /// parse the nodes from byte `start` up to the first tag named
@@ -1225,6 +1241,23 @@ mod tests {
             },
             _ => panic!(),
         }
+    }
+
+    #[test]
+    fn compiler_callback_is_removed_on_unwind() {
+        Python::initialize();
+        Python::attach(|py| {
+            let mut parser = Parser::new(py, "".into(), Engine::empty().into(), None);
+            let mut installed = false;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                parser.with_active(|| {
+                    installed = BODY_CALLBACK.is_set();
+                    panic!("compiler unwound");
+                });
+            }));
+            assert!(installed && result.is_err());
+            assert!(!BODY_CALLBACK.is_set());
+        });
     }
 
     #[test]
