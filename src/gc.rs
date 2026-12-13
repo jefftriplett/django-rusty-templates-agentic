@@ -356,7 +356,7 @@ impl Trace for parse::PythonNode {
 impl Trace for FilterType {
     fn trace(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
         match self {
-            Self::Django(filter) => filter.filter.trace(visit),
+            Self::AdminUrl(filter) | Self::Django(filter) => filter.filter.trace(visit),
             Self::External(filter) => filter.filter.trace(visit),
             Self::TruncateChars(filter) => filter.django.filter.trace(visit),
             Self::TruncateCharsHtml(filter) => filter.django.filter.trace(visit),
@@ -498,7 +498,7 @@ impl Trace for StockNode {
                 setting: _,
                 target: _,
             } => {}
-            Self::Node(node) => node.trace(visit)?,
+            Self::Node(_, node) => node.trace(visit)?,
             Self::Flag {
                 nodes,
                 kind: _,
@@ -611,7 +611,9 @@ impl Trace for Tag {
             Self::Regroup(value) => value.trace(visit)?,
             Self::For(value) => value.trace(visit)?,
             Self::Include(value) => value.trace(visit)?,
-            Self::With { assignments, nodes } => {
+            Self::With {
+                assignments, nodes, ..
+            } => {
                 assignments.trace(visit)?;
                 nodes.trace(visit)?;
             }

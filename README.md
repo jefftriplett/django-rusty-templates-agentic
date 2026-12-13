@@ -101,39 +101,42 @@ TEMPLATES = [
 
 * **Built-in tags.** All of Django's built-in tags (`defaulttags` and `loader_tags`), including `querystring`, `partialdef` and `partial` on the Django versions that have them.
 * **Built-in filters.** All 57 of Django's built-in filters.
-* **Stock libraries.** The tags from `{% load i18n %}`, `{% load l10n %}`, `{% load tz %}`, `{% load static %}` and `{% load cache %}`, and the filters from `{% load l10n %}` (`localize`, `unlocalize`), `{% load tz %}` (`localtime`, `utc`, `timezone`), `{% load i18n %}` (`language_name`, `language_name_local`, `language_name_translated`, `language_bidi`) and all of `{% load humanize %}` (`intcomma`, `intword`, `ordinal`, `apnumber`, `naturalday`, `naturaltime`). A library that registers its own filters under these names keeps them.
+* **Template loaders.** Custom Django loaders can supply templates through `get_template_sources()` and `get_contents()`, including inside the cached loader. Rust compiles the returned source. Loader classes that only implement a custom `get_template()` need the source methods to work with this engine.
+* **Stock libraries.** The tags from `{% load i18n %}`, `{% load l10n %}`, `{% load tz %}`, `{% load static %}` and `{% load cache %}`, and the filters from `{% load l10n %}` (`localize`, `unlocalize`), `{% load tz %}` (`localtime`, `utc`, `timezone`), `{% load i18n %}` (`language_name`, `language_name_local`, `language_name_translated`, `language_bidi`) and all of `{% load humanize %}` (`intcomma`, `intword`, `ordinal`, `apnumber`, `naturalday`, `naturaltime`). The admin URL filters `admin_urlname` and `admin_urlquote` handle common model names and primary keys in Rust. A library that registers its own filters under these names keeps them.
 * **Admin and flatpages tags.** The admin's inclusion tags (`submit_row`, `result_list`, `pagination`, `admin_actions`, the object tools and the rest), `get_admin_log` and `get_flatpages` compile natively, so the admin's change form, change list and index pages no longer fall back to Django's parser. Their functions and queries still run in Python, with the live context.
 
-Checked against Django 5.2 and the development version with `engine.explain_template()`; see [Inspecting templates](#inspecting-templates).
+See [Inspecting templates](#inspecting-templates) for parser decisions and the [filter and tag audit](docs/filter-tag-audit.md) for runtime fallbacks measured across Django 5.2 through 6.2 development.
 
 **Not ported.** These run Django's Python code for every call:
 
 | Library | Filters and tags | Notes |
 |---|---|---|
-| `django.contrib` | The admin's simple tags and filters | Run as custom libraries. See [Django contrib apps](#django-contrib-apps). |
+| `django.contrib` | Admin simple tags and filters such as `cell_count` | The two stock admin URL filters have native paths. See [Django contrib apps](#django-contrib-apps). |
 | Your project | Custom filters and tags | See below. |
 
-Custom filters run in Python and are called as Django calls them: `is_safe`, `needs_autoescape` and `expects_localtime` are honoured, and quoted string arguments arrive as `SafeString`. `simple_tag` and `inclusion_tag` tags are called from Rust. Tags with their own compile function use Django's parser for that tag, and the rest of the template stays native.
+Custom filters run in Python and are called as Django calls them: `is_safe`, `needs_autoescape` and `expects_localtime` are honoured, and quoted string arguments arrive as `SafeString`. `simple_tag` and `inclusion_tag` tags are called from Rust. Custom compilers normally trigger hybrid parsing. [Isolated compilers](#isolating-custom-tag-compilers) let Rust keep parsing the surrounding template.
 
-**Ported, but calls Django.** These are parsed and rendered in Rust, then call Django APIs for their results:
+**Native parsing with Django calls.** These tags use Django services or Python implementations during rendering.
 
-* `url` uses the URL resolver, `static` storage, `cache` the cache, `csrf_token` CSRF, and `translate`/`blocktranslate` translations.
-* `csp_nonce_attr` (Django 6.1+) calls Django's tag function.
+* `url` uses the URL resolver, `static` storage, `cache` the cache, and `translate`/`blocktranslate` translations.
+* `debug` calls Django’s `DebugNode.render`. `csp_nonce_attr` (Django 6.1+) calls Django’s tag function. `querystring` handles standard UTF-8 QueryDicts and Django 6 plain dictionaries in Rust. It delegates implicit live contexts, custom mappings and unsupported values or encodings to Django.
 
 **Ported, with fallbacks for unusual input.** Some built-in filters hand only that input to Django, where Python or Django behave differently between versions:
 
-* `urlize` and `urlizetrunc`: non-ASCII words, links with `[` or `]`, and links whose HTML entities decode to non-ASCII text.
-* `truncatechars_html` and `truncatewords_html`: HTML with comments, `<script>`-like elements, a bare `<`, or `<` and `>` inside an attribute value; numeric references to control characters; and text ending in an unfinished `&` reference.
+* `title` handles contextual Greek sigma, sharp s, Latin titlecase digraphs and Latin and Armenian ligatures in Rust. Greek iota subscript mappings and some other Unicode case mappings still use Django.
+* `urlize` and `urlizetrunc`: bare Unicode domains, Unicode email addresses, hosts requiring Unicode normalization, and links with `[` or `]` still use Django. Rust handles common multilingual HTTP(S) and `www.` links.
+* `truncatechars_html` and `truncatewords_html` use Django for comments, `<script>`-like elements, a bare `<`, a `<` inside an attribute value, numeric references to control characters and unfinished `&` references. A quoted `>` in an attribute is handled in Rust.
 * `striptags`: HTML with comments, `<script>`-like elements, loosely formed tags, or a reference without its `;`.
 * `json_script`: `timedelta`s, aware `time`s, subclasses of the JSON types and keys that aren't strings or ints.
 * `stringformat`: flags and conversions beyond `s d i x X o f F e E`, and values other than numbers, strings, `Decimal`s and objects printed with `%s`.
 * `floatformat`: values that aren't plain numbers or decimal strings, and precisions above 200.
-* `dictsort` and `dictsortreversed`: keys that start with `_` or are numbers. `unordered_list`: nested generators and list subclasses.
+* `dictsort` and `dictsortreversed` use Django for private paths, numeric strings and index arguments outside the signed 64-bit range. Rust sorts arbitrary-size integer keys. Python handles comparisons involving NaN, custom objects or floats mixed with integers outside ±2⁵³.
+* `unordered_list` uses Django for nested generators and list subclasses.
 * `date`, `time` and the date formatter: values that aren't `date`, `time` or `datetime` objects (an empty string and `None` are native), and time zones other than `datetime.timezone` and `ZoneInfo`.
-* Printing values (`{{ value }}`): `Decimal`s written with an exponent or that aren't finite, floats with an exponent, subclasses of `int`, `float`, `Decimal`, `date`, `time` and `datetime`, and dates inside a `{% localize %}` block.
+* Printing values (`{{ value }}`): non-finite or very long `Decimal`s, exponent values beyond Django's 200-digit fixed-point limit, and subclasses of `int`, `float`, `Decimal`, `date`, `time` and `datetime`.
 * `localize` and `unlocalize`: the same numbers, `str` subclasses, and `unlocalize` of dates.
 * `localtime`, `utc` and `timezone`: `datetime` subclasses and tzinfos without an offset.
-* The `humanize` filters: subclasses, `intcomma` with an argument, `intword` above 2⁵³, and `naturalday` and `naturaltime` while a test has replaced the module's `datetime`.
+* The `humanize` filters: unsupported subclasses, non-boolean localization arguments to `intcomma`, `intword` above 2⁵³, and replacements for the humanize clock that are outside the `datetime` class hierarchy.
 * `language_name*` and `language_bidi`: codes that aren't plain strings, and codes `get_language_info` rejects.
 
 Missing variables, `None`, QuerySets, generators, model instances, lazy translations and `Decimal`s don't count as unusual: the filters that accept them handle them in Rust.
@@ -146,10 +149,10 @@ Every template that ships with `django.contrib` and `django.forms` compiles nati
 
 | App | Rusty support | Checked with Django's tests |
 |---|---|---|
-| `admin` | All templates native. The inclusion tags (`submit_row`, `result_list`, `pagination`, …) and `get_admin_log` are native. `add_preserved_filters`, `paginator_number`, `admin_urlname`, `admin_urlquote` and `cell_count` call Python; they run a few times per page, so porting them would save little ([#346](https://github.com/jefftriplett/django-rusty-templates-agentic/issues/346)). | `admin_views`, `admin_changelist`, `admin_inlines`, `admin_widgets`, `admin_filters`, `admin_utils` |
+| `admin` | All templates native. The inclusion tags and `get_admin_log` execute Python functions or nodes. `add_preserved_filters`, `paginator_number`, `admin_list_filter` and `cell_count` also call Python. Rust handles common `admin_urlname` and `admin_urlquote` calls ([#492](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/492)). | `admin_views`, `admin_changelist`, `admin_inlines`, `admin_widgets`, `admin_filters`, `admin_utils` |
 | `admindocs` | All templates native. | `admin_docs` |
 | `auth` | All templates native. | `auth_tests` |
-| `flatpages` | `get_flatpages` native; its query runs in Python. | `flatpages_tests` |
+| `flatpages` | Rust recognizes `get_flatpages` and calls Django’s compiler and node. | `flatpages_tests` |
 | `humanize` | All six filters native. | `humanize_tests` |
 | `sitemaps` | All templates native. | `sitemaps_tests` |
 | `syndication` | Feed title and description templates render with Rusty. | `syndication_tests` |
@@ -208,16 +211,19 @@ full Django Context construction during native loop value formatting.
 measures read-only, mutating, retaining and failing captured callables with small
 and large contexts, using flat and scoped templates through `from_string` and
 filesystem loaders. Plain string/integer controls include sparse and dense flat
-templates so avoiding imports cannot hide a slower native variable path. Flat templates with variables or filters can read an exact
-Django `Context` directly when a context dictionary has at least 64 bindings and at least eight bindings
-per rendering node;
-this avoids importing unrelated bindings and making callable snapshots. Retained
-dictionaries are the caller's live dictionaries, as in Django. Scoped templates,
-context subclasses and request contexts keep their existing synchronization path.
+templates so avoiding imports cannot hide a slower native variable path.
+A plain `Context(dict)` reads the caller's dictionary lazily. For unbound
+contexts with extra layers and up to 64 keys total, including built-ins,
+Rust can bind just the referenced values for direct string substitutions
+and simple loops over lists or tuples of strings. It checks the values on
+each render and keeps the live stack for callbacks, custom mappings, larger
+contexts and template signal listeners. Request contexts and subclasses
+that override `flatten()` retain their synchronization paths.
 Use `--baseline` locally to compare these cases with a 15% regression gate.
 
 `uv run python scripts/benchmark_render_output.py --json-output output.json`
-also tracks block and `with` scopes with small and large caller contexts.
+also tracks block and `with` scopes, dense substitutions and loops with small
+and large caller contexts built using `Context.push()`.
 Each case runs in fresh processes with matching Django controls; use
 `--baseline` to check a later revision locally against a 15% regression gate.
 
@@ -251,6 +257,56 @@ inspection and direct indexing. `template.nodelist.rendering_nodes` contains the
 compiled runtime regions. Inspecting Python nodes does not mean their render
 methods execute; the component regression tests disable those methods to verify
 Rust dispatch. Region source spans preserve UTF-8 offsets without rewriting tags.
+
+### Measuring Python fallbacks
+
+Use `capture_fallbacks()` around the synchronous work you want to measure.
+Include compilation to count parser handoffs, or compile before the scope
+to measure warm rendering. The report is populated when the scope exits,
+including on exceptions.
+
+```python
+from django_rusty_templates import Engine, capture_fallbacks
+
+template = Engine().from_string("{{ name|title }}")
+with capture_fallbacks() as report:
+    template.render({"name": "alice"})
+    template.render({"name": "ᾼ"})
+
+print(report["dispatch"]["filter"])  # 2 filter evaluations
+print(report["filter"]["title"])     # 1 call to Django's title filter
+```
+
+Run `uv run python scripts/profile_filter_handoffs.py` with a release build to compare warm renders of 100 values against Django. It checks output first, captures handoffs in a separate render and prints JSON with median timings in microseconds. The workloads include multilingual text, malformed HTML, sequence and numeric filters, and localized numbers and dates. Use `--number 1 --repeat 1` for a quick parity check.
+
+Run `uv run python scripts/profile_admin_render.py` to profile the admin index, user list and change form with 50 synthetic users in an in-memory database. It reports Python helper calls, handoffs and database queries during template rendering. Django still handles permissions, ORM access, URL resolution and preserving query parameters.
+
+Only observed counters appear. Each scope counts nested work on its own
+thread, including renders from other engines. Keep the scope on one thread
+and avoid spanning an `await`. Reports contain operation names and counts.
+They omit template source, context values and filenames.
+
+| Category | What it counts |
+|---|---|
+| `dispatch` | Filter evaluations through Rust's filter dispatcher, including callbacks and fallbacks |
+| `parser` | Attempts to compile a full template with Django or invoke an isolated compiler. A failed isolation attempt can trigger both |
+| `token_compiler` | Calls to Django to compile `get_admin_log` and `get_flatpages` |
+| `filter`, `tag` | Whole Django filter calls, `querystring` fallbacks and Django renders of `debug`, `get_admin_log` and `get_flatpages` |
+| `helper` | Selected smaller calls such as `regroup.expression` (once per grouping operation), `urlizer.word`, `Truncator.chars`, `dateformat`, `sorted`, `random.choice` and `pprint.pformat` |
+| `callback` | External filters, simple and inclusion tags, and Python nodes called by Rust |
+| `service` | URL reversal, static URL, cache lookup and translation operations |
+| `format` | Calls to Django's `render_value_in_context` from variable and `firstof` rendering |
+| `context` | Context exports, the subset exported for test signals (`signal_export`), and input flattening at render entry |
+
+These counters measure selected call sites. They exclude arbitrary Python
+object methods, Python calls inside Django's own nodes and some lower-level
+helpers. A filter can make multiple helper calls. Subtracting the categories
+from the dispatch total cannot establish how much time Rust spent rendering.
+
+To measure the upstream suite, add `--capture-fallbacks --json-output results.json`
+to `scripts/run_django_test_suite.py`. The `runtime_handoffs` field aggregates
+the runner's main thread. The separate `fallbacks` field still drives the
+per-test parser allowlist.
 
 ### Isolating custom tag compilers
 
@@ -342,6 +398,10 @@ runs, and its template goes back to Django's parser when the compiler:
 
 A template that uses a tag whose compiler sets `rusty_requires_full_parser`
 isn't tried at all.
+
+When a custom compiler changes the token stream, Rusty keeps the parsed nodes
+so recompiling from the original text cannot undo the edit. A compiler can
+also read the selected loader through `parser.origin.loader`.
 
 Going back to Django's parser compiles the template again, so every custom
 compiler that already ran for it runs a second time. A compiler that counts its

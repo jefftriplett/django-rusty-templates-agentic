@@ -306,6 +306,7 @@ pub enum Tag {
     Load,
     ResetCycle(CycleId),
     With {
+        callback_free: bool,
         assignments: Vec<(String, TagElement)>,
         nodes: Vec<TokenTree>,
     },

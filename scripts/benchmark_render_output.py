@@ -69,6 +69,14 @@ def fixtures():
     for size in (3, 1000):
         scope_values = {f"padding_{i}": i for i in range(size)}
         scope_values["value"] = "outer"
+        cases[f"pushed_loop_{size}"] = (
+            "{% for item in items %}{{ value }} {{ item }}{% endfor %}",
+            {**scope_values, "items": ["A"] * 50},
+        )
+        cases[f"pushed_dense_{size}"] = (
+            "{{ value }} {{ role }}" * 50,
+            scope_values,
+        )
         cases[f"with_scopes_{size}"] = (
             "{% with local=value %}{{ local }}{{ value }}{% endwith %}" * 8,
             scope_values,
@@ -83,6 +91,13 @@ def fixtures():
 
 
 ISOLATION = "fresh-process-per-case-v2"
+
+
+def render_context(case, values):
+    context = Context(values)
+    if case.startswith("pushed_"):
+        context.push(role="admin")
+    return context
 
 
 def case_keys(cases):
@@ -268,7 +283,7 @@ def main():
                     expected = (
                         engines["django"]
                         .get_template(case + ".html")
-                        .render(Context(values))
+                        .render(render_context(case, values))
                     )
                     for path in ("loaded", "from_string"):
                         key = f"{prefix}{case}/{path}"
@@ -281,7 +296,10 @@ def main():
                             for arm, engine in engines.items()
                         }
                         for arm, template in templates.items():
-                            assert template.render(Context(values)) == expected, (
+                            assert (
+                                template.render(render_context(case, values))
+                                == expected
+                            ), (
                                 case,
                                 path,
                                 arm,
@@ -290,7 +308,7 @@ def main():
                             {
                                 arm: (
                                     lambda template=template: template.render(
-                                        Context(values)
+                                        render_context(case, values)
                                     ),
                                     args.number,
                                     1,

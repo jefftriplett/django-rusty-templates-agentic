@@ -223,6 +223,7 @@ fn truncate_chars_html(
     // Passing the cached translation saves Django's `pgettext` calls: one
     // to size the text and one for each truncation.
     // `chars(num, truncate, html)` has this order in every supported version.
+    crate::fallbacks::record("helper", "Truncator.chars");
     let truncated = TRUNCATOR
         .import(py, "django.utils.text", "Truncator")?
         .call1((text,))?
@@ -300,7 +301,7 @@ fn strict_start_tag(text: &str) -> Option<(usize, String, bool)> {
                             let value = &bytes[index + 1..index + 1 + length];
                             // The parser reports the tag's own text, so
                             // a reference in the value changes nothing.
-                            if value.iter().any(|byte| matches!(byte, b'<' | b'>')) {
+                            if value.contains(&b'<') {
                                 return None;
                             }
                             index += length + 2;

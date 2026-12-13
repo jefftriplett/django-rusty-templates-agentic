@@ -4,8 +4,9 @@ as Django, including the ones still left to Django's Python code."""
 
 import pytest
 from django.template import Context, Engine as DjangoEngine
+from django.utils.safestring import mark_safe
 
-from django_rusty_templates import Engine
+from django_rusty_templates import Engine, capture_fallbacks
 
 TITLES = [
     "josé garcía-lópez",
@@ -21,14 +22,14 @@ TITLES = [
     "中文 mixed 文字",
     "emoji 🙂 text",
     "ǌ and ʼn",
-    # Left to Python: a titlecase that isn't the uppercase, a final sigma,
-    # and cased letters past Armenian.
     "straße ßeta",
     "ǆungla ǅ ǲ",
+    "և",
     "ὈΔΥΣΣΕΎΣ ΣΟΦΟΣ",
     "ﬁre ﬂy",
-    "և",
+    # Left to Python for special mappings and Unicode version differences.
     "ᾳδης",
+    "ƛΣ ɤa ʕa ΑΣʕΣΣ",
     "ა ბ ǆ",
     "𐐨𐐩 deseret",
 ]
@@ -99,3 +100,60 @@ def test_striptags_keeps_complete_references():
 def test_truncation_counts_a_reference_as_one_character():
     _, actual = render_both("{{ s|truncatechars_html:7 }}", "<p>a &amp; b c d e</p>")
     assert actual == "<p>a &amp; b …</p>"
+
+
+@pytest.mark.parametrize("safe", [False, True])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "straße ßeta 1ß a'ß",
+        "ǆungla ǅ ǲ Ǆǅǆ Ǉǈǉ Ǌǋǌ Ǳǲǳ",
+        "և ևԱ Աև",
+        "Σ σ ς ΣΣΣ ΣΟΦΟΣ ὈΔΥΣΣΕΎΣ",
+        "σςΟΣ.Α ΟΣ'Α ΟΣ́Α ΟΣ́ Σ́Σ aΣ:Σ",
+        "ﬀ ﬁ ﬂ ﬃ ﬄ ﬅ ﬆ ﬓ ﬔ ﬕ ﬖ ﬗ",
+        "1ﬀ a'ﬁ aﬃ ﬂOWER Աﬓ",
+    ],
+)
+def test_special_titlecase_stays_native(safe, text):
+    value = f"<{text}>"
+    data = {"s": mark_safe(value) if safe else value}
+    source = "{{ s|title }}"
+    expected = DjangoEngine().from_string(source).render(Context(data))
+    with capture_fallbacks() as report:
+        assert Engine().from_string(source).render(Context(data)) == expected
+    assert report["dispatch"] == {"filter": 1}
+    assert "filter" not in report
+
+
+@pytest.mark.parametrize("safe", [False, True])
+@pytest.mark.parametrize(
+    "expression", ["urlize", "urlizetrunc:20", "urlizetrunc:21", "urlizetrunc:22"]
+)
+@pytest.mark.parametrize(
+    "text",
+    [
+        "(https://bücher.de/東京).",
+        "https://例子.com/🙂?q=é&amp;x=1#δοκιμή",
+        "https://example.org/&#233;?q=%C3%A9",
+        "https://example.com/)é)",
+        "https://a.com/" + "é" * 2034,
+    ],
+)
+def test_native_unicode_link(safe, expression, text):
+    data = {"s": mark_safe(text) if safe else text}
+    source = "{{ s|" + expression + " }}"
+    expected = DjangoEngine().from_string(source).render(Context(data))
+    with capture_fallbacks() as report:
+        assert Engine().from_string(source).render(Context(data)) == expected
+    assert report == {"dispatch": {"filter": 1}}
+
+
+@pytest.mark.parametrize("expression", FILTERS)
+def test_native_quoted_attribute_with_greater_than(expression):
+    with capture_fallbacks() as report:
+        expected, actual = render_both(
+            "{{ s|" + expression + " }}", '<p title="a > b">one &amp; two three</p>'
+        )
+    assert actual == expected
+    assert report == {"dispatch": {"filter": 1}}

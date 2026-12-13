@@ -18,7 +18,7 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::{MutexExt, PyOnceLock};
 use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyString, PyTuple, PyType};
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use super::common::interned_name;
 use super::dateformat::localize_datetime;
@@ -246,7 +246,8 @@ pub struct Context {
     django_context_base: RefCell<Option<Py<PyDict>>>,
     django_context_changes: HashSet<String>,
     pub string_if_invalid: String,
-    names: Vec<HashSet<String>>,
+    // Checked on every variable read of a loop on native scopes.
+    names: Vec<FxHashSet<String>>,
     include_cache: HashMap<(CycleId, IncludeTemplateKey), Gc<Template>>,
     pub(crate) cycle_indices: HashMap<CycleId, usize>,
     changed_states: Vec<HashMap<CycleId, Py<PyAny>>>,
@@ -635,6 +636,7 @@ impl Context {
         kwargs.set_item("autoescape", self.autoescape)?;
         kwargs.set_item("use_l10n", self.use_l10n)?;
         kwargs.set_item("use_tz", self.use_tz)?;
+        crate::fallbacks::record("context", "export");
         let mut cached_base = self.django_context_base.borrow_mut();
         let base = if let Some(base) = cached_base.as_ref() {
             base
@@ -925,7 +927,7 @@ impl Context {
     pub fn push_variable(&mut self, name: String, value: Bound<'_, PyAny>, index: usize) {
         let replace = index != 0;
         if !replace {
-            let mut names_set = HashSet::new();
+            let mut names_set = FxHashSet::default();
             names_set.insert(name.clone());
             self.names.push(names_set);
             self.note_loop_scope(false);
@@ -1026,10 +1028,12 @@ impl Context {
         py: Python<'py>,
         values: impl IntoIterator<Item = (&'a str, Bound<'py, PyAny>)>,
     ) -> PyResult<()> {
-        self.names.push(HashSet::new());
+        self.names.push(FxHashSet::default());
         for (name, value) in values {
             if let Some(live) = &self.formatting_context {
-                live.bind(py).set_item(name, &value)?;
+                let live = live.bind(py);
+                let methods = super::live::Methods::cached(&self.live_methods, live)?;
+                super::live::set(live, methods, &interned_name(py, name), &value)?;
             }
             // A name given twice keeps its last value.
             let first = self
@@ -1477,6 +1481,39 @@ impl Context {
             .str()
             .expect("All elements of the dictionary can be converted to a string");
         forloop_str.to_string()
+    }
+
+    /// Pin the same child the include will use for the rest of this render.
+    /// Never run a loader or compiler just to decide whether to shadow a loop.
+    pub(crate) fn pin_native_include(
+        &mut self,
+        py: Python<'_>,
+        engine: &Engine,
+        name: String,
+        id: CycleId,
+    ) -> PyResult<bool> {
+        if name.contains('#') {
+            return Ok(false);
+        }
+        match self
+            .include_cache
+            .entry((id, IncludeTemplateKey::String(name)))
+        {
+            Entry::Occupied(entry) => entry.get().can_shadow_include(py),
+            Entry::Vacant(entry) => {
+                let (_, IncludeTemplateKey::String(name)) = entry.key() else {
+                    unreachable!()
+                };
+                let Some(child) = engine.cached_native_template(py, name) else {
+                    return Ok(false);
+                };
+                if !child.can_shadow_include(py)? {
+                    return Ok(false);
+                }
+                entry.insert(Gc::new(child));
+                Ok(true)
+            }
+        }
     }
 
     pub fn get_or_insert_include(
@@ -2390,11 +2427,10 @@ impl<'t, 'py> Content<'t, 'py> {
                     }
                     return Ok(());
                 }
-                // Inside `{% localize %}` the `use_l10n` override goes to Django.
                 if context.format_values
-                    && context.use_l10n.is_none()
                     && let Some(formatted) = localize_datetime(
                         &content,
+                        context.use_l10n,
                         context.use_tz,
                         &mut context.date_cache.borrow_mut(),
                     )?
@@ -2426,6 +2462,7 @@ impl<'t, 'py> Content<'t, 'py> {
                             content.str()?.into_any()
                         }
                     } else {
+                        crate::fallbacks::record("format", "render_value_in_context");
                         RENDER_VALUE
                             .import(py, "django.template.base", "render_value_in_context")?
                             .call1((content, context.value_formatting_context(py)?))?
@@ -2523,13 +2560,12 @@ impl<'t, 'py> Content<'t, 'py> {
                         number
                     }));
                 }
-                if context.use_l10n.is_none()
-                    && let Some(formatted) = localize_datetime(
-                        &content,
-                        context.use_tz,
-                        &mut context.date_cache.borrow_mut(),
-                    )?
-                {
+                if let Some(formatted) = localize_datetime(
+                    &content,
+                    context.use_l10n,
+                    context.use_tz,
+                    &mut context.date_cache.borrow_mut(),
+                )? {
                     return Ok(Cow::Owned(if context.autoescape {
                         encode_quoted_attribute(&formatted).into_owned()
                     } else {
@@ -2538,6 +2574,7 @@ impl<'t, 'py> Content<'t, 'py> {
                 }
                 if is_localizable(&content)? {
                     let py = content.py();
+                    crate::fallbacks::record("format", "render_value_in_context");
                     let rendered = RENDER_VALUE
                         .import(py, "django.template.base", "render_value_in_context")?
                         .call1((content, context.value_formatting_context(py)?))?;

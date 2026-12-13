@@ -17,6 +17,7 @@ pub use nodes::{
 };
 pub use stock::StockNode;
 use tags::TagContext;
+pub use tags::callback_free;
 
 use builtin_filter::BuiltinFilter;
 

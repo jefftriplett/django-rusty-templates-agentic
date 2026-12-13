@@ -26,20 +26,28 @@ urlpatterns = [path("", view)]
     ],
 )
 @pytest.mark.parametrize(
-    "parent,expected",
+    "parent,expected,body",
     [
-        ('<p>{{ name }}</p>{% include "child.html" %}', ["parent.html", "child.html"]),
+        (
+            '<p>{{ name }}</p>{% include "child.html" %}',
+            ["parent.html", "child.html"],
+            b"<p>world</p><p>world</p>",
+        ),
         (
             '{% extends "base.html" %}{% block body %}{{ name }}{% include "child.html" %}{% endblock %}',
             ["parent.html", "base.html", "child.html"],
+            b"world<p>world</p>",
         ),
         (
             '{% include "child.html" with name="child" only %}',
             ["parent.html", "child.html"],
+            b"<p>child</p>",
         ),
     ],
 )
-def test_client_template_and_context_introspection(client, backend, parent, expected):
+def test_client_template_and_context_introspection(
+    client, backend, parent, expected, body
+):
     templates = {
         "parent.html": parent,
         "child.html": "<p>{{ name }}</p>",
@@ -57,6 +65,7 @@ def test_client_template_and_context_introspection(client, backend, parent, expe
     with override_settings(TEMPLATES=config, ROOT_URLCONF=__name__):
         response = client.get("/")
     assert response.status_code == 200
+    assert response.content == body
     assert [template.name for template in response.templates] == expected
     assert response.context["name"] == "world"
     assert response.context["processed"] == "/"
