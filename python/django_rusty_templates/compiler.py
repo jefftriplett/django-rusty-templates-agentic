@@ -82,7 +82,9 @@ class NativeBody(NodeList):
 
 
 class CompilerParser(Parser):
-    def __init__(self, source, engine, filename=None, template_name=None, native_origin=None):
+    def __init__(
+        self, source, engine, filename=None, template_name=None, native_origin=None
+    ):
         self.source = source
         self.engine = engine
         self.end = 0
