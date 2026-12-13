@@ -279,14 +279,20 @@ class NativeParser(Parser):
         self.lazy_arguments = {}
 
     def next_token(self):
-        token = super().next_token()
+        # Django pops from its reversed token stack. Compare against the
+        # snapshot without building another tuple for each token.
+        token = self.tokens.pop()
         index = len(self.tokens)
-        if index >= len(self.original) or self.original[index] != (
-            token,
-            token.token_type,
-            token.contents,
-        ):
+        if index >= len(self.original):
             self.changed_tokens = True
+        else:
+            original, kind, contents = self.original[index]
+            if (
+                token is not original
+                or token.token_type is not kind
+                or token.contents != contents
+            ):
+                self.changed_tokens = True
         self.variable_token = token if token.token_type is TokenType.VAR else None
         return token
 

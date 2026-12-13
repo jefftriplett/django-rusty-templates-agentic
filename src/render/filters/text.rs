@@ -465,29 +465,24 @@ impl ResolveFilter for Phone2numericFilter {
             // Keep contextual lowercasing (e.g. final sigma) intact. Limit
             // Unicode handling to ranges with stable mappings across versions.
             let input = text.as_str();
-            let lower;
-            let phone = if input.is_ascii() {
-                input
+            let digit = |ch: char| match ch.to_ascii_lowercase() {
+                'a'..='c' => '2',
+                'd'..='f' => '3',
+                'g'..='i' => '4',
+                'j'..='l' => '5',
+                'm'..='o' => '6',
+                'p'..='s' => '7',
+                't'..='v' => '8',
+                'w'..='z' => '9',
+                other => other,
+            };
+            let numeric = if input.is_ascii() {
+                input.bytes().map(|byte| digit(char::from(byte))).collect()
             } else if input.chars().all(|c| c <= '\u{052f}') {
-                lower = input.to_lowercase();
-                &lower
+                input.to_lowercase().chars().map(digit).collect()
             } else {
                 return self.django.resolve(variable, py, template, context);
             };
-            let numeric = phone
-                .chars()
-                .map(|ch| match ch.to_ascii_lowercase() {
-                    'a'..='c' => '2',
-                    'd'..='f' => '3',
-                    'g'..='i' => '4',
-                    'j'..='l' => '5',
-                    'm'..='o' => '6',
-                    'p'..='s' => '7',
-                    't'..='v' => '8',
-                    'w'..='z' => '9',
-                    other => other,
-                })
-                .collect();
             return Ok(Some(text.into_content(numeric, context)));
         }
         self.django.resolve(variable, py, template, context)
