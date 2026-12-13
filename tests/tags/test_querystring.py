@@ -130,7 +130,7 @@ def test_positional_querydict_stays_native(autoescape):
         "{% querystring q drop=None page=2 %}|{% querystring q as link %}{{ link }}"
     )
     q = QueryDict("x=1&x=two+words&drop=1&name=%C3%A9")
-    before = list(q.lists())
+    before = [(key, list(values)) for key, values in q.lists()]
     data = {"q": q}
     expected = (
         DjangoEngine().from_string(source).render(Context(data, autoescape=autoescape))

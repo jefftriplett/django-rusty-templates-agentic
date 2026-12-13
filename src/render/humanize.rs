@@ -8,7 +8,7 @@
 //! grouped by the same code `floatformat`'s `g` suffix uses.
 //!
 //! Only plain values are handled: exact `int`, `float`, `Decimal`, `str`
-//! and `datetime` objects. Anything else, a filter argument, and Django
+//! and `datetime` objects. Unsupported inputs, arguments and Django
 //! versions this port hasn't been checked against call Django's filter.
 
 use std::borrow::Cow;
@@ -544,18 +544,10 @@ fn naturaltime<'t, 'py>(
     if !value.is_exact_instance_of::<PyDateTime>() {
         return Ok(None);
     }
-    let module = HUMANIZE_MODULE
-        .get_or_try_init(py, || py.import(HUMANIZE).map(Bound::unbind))?
-        .bind(py);
-    // Use the same clock as Django, including datetime subclasses used
-    // by clock-freezing tools. Arbitrary replacement objects stay in Python.
-    let datetime = module.getattr(intern!(py, "datetime"))?;
-    if !datetime
-        .cast::<PyType>()
-        .is_ok_and(|ty| ty.is_subclass_of::<PyDateTime>().unwrap_or(false))
-    {
+    let module = humanize_module(py)?;
+    let Some(datetime) = humanize_clock(module)? else {
         return Ok(None);
-    }
+    };
     let datetime_value = value.cast::<PyDateTime>()?;
     // `is_aware(value)`: `utcoffset()` isn't `None`.
     let aware = datetime_value.get_tzinfo().is_some()
@@ -610,6 +602,20 @@ fn naturaltime<'t, 'py>(
     let formatted = strings.natural_time(py, module, key, count)?.to_string();
     // `naturaltime` isn't `is_safe`, so its text is escaped.
     Ok(Some(text(formatted, false)))
+}
+
+fn humanize_clock<'py>(module: &Bound<'py, PyModule>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let py = module.py();
+    // Use the same clock as Django, including datetime subclasses used
+    // by clock-freezing tools. Arbitrary replacement objects stay in Python.
+    let datetime = module.getattr(intern!(py, "datetime"))?;
+    if !datetime
+        .cast::<PyType>()
+        .is_ok_and(|ty| ty.is_subclass_of::<PyDateTime>().unwrap_or(false))
+    {
+        return Ok(None);
+    }
+    Ok(Some(datetime))
 }
 
 fn humanize_module(py: Python<'_>) -> PyResult<&Bound<'_, PyModule>> {
@@ -718,15 +724,9 @@ fn naturalday<'t, 'py>(
         return Ok(None);
     }
     let module = humanize_module(py)?;
-    // Use the same clock as Django, including datetime subclasses used
-    // by clock-freezing tools. Arbitrary replacement objects stay in Python.
-    let datetime = module.getattr(intern!(py, "datetime"))?;
-    if !datetime
-        .cast::<PyType>()
-        .is_ok_and(|ty| ty.is_subclass_of::<PyDateTime>().unwrap_or(false))
-    {
+    let Some(datetime) = humanize_clock(module)? else {
         return Ok(None);
-    }
+    };
     // `expects_localtime=True`.
     let value = if is_datetime {
         template_localtime(
