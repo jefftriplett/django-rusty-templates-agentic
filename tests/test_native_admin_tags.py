@@ -375,3 +375,20 @@ def test_custom_admin_url_filter_and_string_translation(monkeypatch):
             .render(Context({"key": Key("x")}))
         )
         assert actual == "custom x|translated &lt;key&gt;"
+
+
+def test_non_string_admin_keys_stay_native():
+    from uuid import UUID
+
+    source = "{% load admin_urls %}{% for key in keys %}{{ key|admin_urlquote }}|{% endfor %}"
+    libraries = {"admin_urls": "django.contrib.admin.templatetags.admin_urls"}
+    data = {"keys": [UUID(int=1), None, False, 1.5, ("a/b", 2)]}
+    expected = (
+        DjangoEngine(libraries=libraries).from_string(source).render(Context(data))
+    )
+    with capture_fallbacks() as report:
+        assert (
+            Engine(libraries=libraries).from_string(source).render(Context(data))
+            == expected
+        )
+    assert report == {"dispatch": {"filter": len(data["keys"])}}

@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDateTime, PyString};
+use pyo3::types::{PyBool, PyDateTime, PyFloat, PyInt, PyString, PyTuple, PyType};
 
 use super::{MARK_FILTER_SAFE, ResolveFilter, SAFEDATA};
 use crate::error::PyRenderError;
@@ -199,6 +199,7 @@ pub(super) fn admin_url<'t, 'py>(
     template: TemplateString<'t>,
     context: &mut Context,
 ) -> ResolveResult<'t, 'py> {
+    static UUID: PyOnceLock<Py<PyType>> = PyOnceLock::new();
     const HEX: &[u8] = b"0123456789ABCDEF";
     let argument = filter.resolve_argument(py, template, context)?;
     let value = variable.unwrap_or_else(|| "".as_content());
@@ -219,7 +220,16 @@ pub(super) fn admin_url<'t, 'py>(
         )
     } else {
         let object = value.to_py(py);
-        if object.is_exact_instance_of::<pyo3::types::PyInt>() {
+        // Django leaves non-string primary keys unchanged. Keep custom
+        // classes on its path, including proxies with dynamic __class__.
+        if object.is_exact_instance_of::<PyInt>()
+            || object.is_none()
+            || object.is_exact_instance_of::<PyBool>()
+            || object.is_exact_instance_of::<PyFloat>()
+            || object.is_exact_instance_of::<PyTuple>()
+            || (!object.is_instance_of::<PyString>()
+                && object.get_type().is(UUID.import(py, "uuid", "UUID")?))
+        {
             return Ok(Some(Content::Py(object)));
         }
         if !object.is_exact_instance_of::<PyString>() && !super::is_exact_safe_string(&object)? {

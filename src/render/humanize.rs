@@ -410,11 +410,31 @@ fn intcomma_number(
                 .and_then(fixed_point)
         }
         _ => match string_value(value)? {
-            Some(text) if decimal => decimal_text(&text)
-                .and_then(DecimalNumber::parse)
-                .as_ref()
-                .and_then(fixed_point),
-            Some(text) => python_int(&text).and_then(|number| integer_digits(&number.into())),
+            Some(text) => {
+                // int() and Decimal() accept fullwidth decimal digits.
+                let digits = if text.is_ascii() {
+                    text
+                } else {
+                    Cow::Owned(
+                        text.chars()
+                            .map(|ch| match ch {
+                                '０'..='９' => {
+                                    char::from_digit(ch as u32 - '０' as u32, 10).unwrap_or(ch)
+                                }
+                                _ => ch,
+                            })
+                            .collect(),
+                    )
+                };
+                if decimal {
+                    decimal_text(&digits)
+                        .and_then(DecimalNumber::parse)
+                        .as_ref()
+                        .and_then(fixed_point)
+                } else {
+                    python_int(&digits).and_then(|number| integer_digits(&number.into()))
+                }
+            }
             None => None,
         },
     })
@@ -423,22 +443,35 @@ fn intcomma_number(
 /// Django's nonlocalized intcomma groups only the optional signed
 /// decimal prefix and preserves the suffix, including trailing zeros.
 fn comma_prefix(input: &str) -> Option<String> {
-    if !input.is_ascii() {
-        return None;
-    }
     let digits = input.strip_prefix('-').unwrap_or(input);
-    let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+    let len = if input.is_ascii() {
+        digits.bytes().take_while(u8::is_ascii_digit).count()
+    } else {
+        // Keep the original glyphs. Other Unicode decimal digits need
+        // Python's regular expression character classes.
+        if !input
+            .chars()
+            .all(|c| c.is_ascii() || matches!(c, '０'..='９'))
+        {
+            return None;
+        }
+        digits
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || matches!(c, '０'..='９'))
+            .count()
+    };
     let mut result = String::with_capacity(input.len() + len / 3);
     if digits != input {
         result.push('-');
     }
-    for (index, digit) in digits[..len].chars().enumerate() {
+    let mut chars = digits.chars();
+    for (index, digit) in chars.by_ref().take(len).enumerate() {
         if index != 0 && (len - index).is_multiple_of(3) {
             result.push(',');
         }
         result.push(digit);
     }
-    result.push_str(&digits[len..]);
+    result.push_str(chars.as_str());
     Some(result)
 }
 
@@ -449,6 +482,15 @@ fn intcomma<'t, 'py>(
     context: &mut Context,
 ) -> PyResult<Option<Content<'t, 'py>>> {
     let Some(number) = intcomma_number(value, series, py)? else {
+        // On Django 5.2 a decimal point guarantees int() fails. Group
+        // the original prefix without localizing or dropping zeroes.
+        if series < (6, 0)
+            && let Some(input) = string_value(value)?
+            && input.contains('.')
+            && let Some(formatted) = comma_prefix(&input)
+        {
+            return Ok(Some(text(formatted, is_safe_input(value, py)?)));
+        }
         return Ok(None);
     };
     let options = NumberOptions {

@@ -119,7 +119,7 @@ Custom filters run in Python and are called as Django calls them: `is_safe`, `ne
 **Native parsing with Django calls.** These tags use Django services or Python implementations during rendering.
 
 * `url` uses the URL resolver, `static` storage, `cache` the cache, and `translate`/`blocktranslate` translations.
-* `debug` calls Django’s `DebugNode.render`. `csp_nonce_attr` (Django 6.1+) calls Django’s tag function. `querystring` delegates positional mappings and unsupported request or value types to Django.
+* `debug` calls Django’s `DebugNode.render`. `csp_nonce_attr` (Django 6.1+) calls Django’s tag function. `querystring` handles standard UTF-8 QueryDicts and Django 6 plain dictionaries in Rust. It delegates implicit live contexts, custom mappings and unsupported values or encodings to Django.
 
 **Ported, with fallbacks for unusual input.** Some built-in filters hand only that input to Django, where Python or Django behave differently between versions:
 
@@ -136,7 +136,7 @@ Custom filters run in Python and are called as Django calls them: `is_safe`, `ne
 * Printing values (`{{ value }}`): non-finite or very long `Decimal`s, exponent values beyond Django's 200-digit fixed-point limit, and subclasses of `int`, `float`, `Decimal`, `date`, `time` and `datetime`.
 * `localize` and `unlocalize`: the same numbers, `str` subclasses, and `unlocalize` of dates.
 * `localtime`, `utc` and `timezone`: `datetime` subclasses and tzinfos without an offset.
-* The `humanize` filters: subclasses, `intcomma` with an argument, `intword` above 2⁵³, and `naturalday` and `naturaltime` while a test has replaced the module's `datetime`.
+* The `humanize` filters: unsupported subclasses, non-boolean localization arguments to `intcomma`, `intword` above 2⁵³, and replacements for the humanize clock that are outside the `datetime` class hierarchy.
 * `language_name*` and `language_bidi`: codes that aren't plain strings, and codes `get_language_info` rejects.
 
 Missing variables, `None`, QuerySets, generators, model instances, lazy translations and `Decimal`s don't count as unusual: the filters that accept them handle them in Rust.
@@ -290,8 +290,9 @@ They omit template source, context values and filenames.
 |---|---|
 | `dispatch` | Filter evaluations through Rust's filter dispatcher, including callbacks and fallbacks |
 | `parser` | Attempts to compile a full template with Django or invoke an isolated compiler. A failed isolation attempt can trigger both |
-| `filter`, `tag` | Calls to Django filter implementations and the `querystring` tag fallback |
-| `helper` | Selected smaller calls such as `urlizer.word`, `Truncator.chars`, `dateformat`, `sorted`, `random.choice` and `pprint.pformat` |
+| `token_compiler` | Calls to Django to compile `get_admin_log` and `get_flatpages` |
+| `filter`, `tag` | Whole Django filter calls, `querystring` fallbacks and Django renders of `debug`, `get_admin_log` and `get_flatpages` |
+| `helper` | Selected smaller calls such as `regroup.expression` (once per grouping operation), `urlizer.word`, `Truncator.chars`, `dateformat`, `sorted`, `random.choice` and `pprint.pformat` |
 | `callback` | External filters, simple and inclusion tags, and Python nodes called by Rust |
 | `service` | URL reversal, static URL, cache lookup and translation operations |
 | `format` | Calls to Django's `render_value_in_context` from variable and `firstof` rendering |

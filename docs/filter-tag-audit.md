@@ -1,8 +1,8 @@
 # Django filter and tag audit
 
-Audited the Python extension at `cfc4da0` on 2026-12-12. The browser build has different coverage. A native parse can still invoke a Django filter, Python node, helper or service at render time.
+Measured the Python extension at `cfc4da0` on 2026-12-12 and repeated the audit on 2026-12-13. The browser build has different coverage. A native parse can still invoke a Django filter, Python node, helper or service at render time.
 
-## Measured handoffs
+## Baseline handoffs
 
 The unchanged upstream template, loader, admin, contrib and applicable CSP tests passed on Python 3.13.16. The counters cover the runner's main thread. They count calls, so a loop can contribute many calls from one template.
 
@@ -18,13 +18,31 @@ The 459 recorded calls were `naturaltime` (224), `intcomma` (71), `time` (48), `
 
 Each series recorded 46 full Django parser calls across 19 tests. These use custom tag compilers such as `echo`, `bad_tag`, a counter and `count_render`. See the [per-test parser allowlist](../scripts/django_fallback_allowlist.txt). Individual render fallbacks do not imply a template was parsed by Django.
 
+## Follow-up measurements
+
+The same checkouts passed all 18,659 applicable tests again, with the same 887,803 filter dispatches. Counts include repeated calls in loops.
+
+| Django | Whole filters before | After | Querystring before | After |
+|---|---:|---:|---:|---:|
+| 5.2 | 117 | 21 | 42 | 24 |
+| 6.0 | 112 | 22 | 144 | 42 |
+| 6.1 | 115 | 25 | 144 | 42 |
+| 6.2 development | 115 | 25 | 144 | 42 |
+| Total | 459 | 93 | 474 | 150 |
+
+The remaining whole-filter calls were `intword` (32), `truncatechars` (24), `intcomma` (17), `naturaltime` (8), `ordinal` (8) and `naturalday` (4). Full-parser use stayed at 46 calls across 19 tests per series.
+
+New counters recorded 120 `debug` renders, 278 `get_admin_log` renders, 28 `get_flatpages` renders, 120 stock token compiler calls and 48 `regroup.expression` operations. These call sites were absent from the original counters.
+
+The pinned checkouts predate Django’s HTML truncation escape fix. In separate local parity tests, three randomized cases per checkout differ at the exact character limit because Rust keeps escaping text. The cases pass against Django 5.2.20, 6.0.11 and 6.1.4.
+
 ## Stock filters
 
 A smoke comparison of all 57 built-in filters with one ordinary input each matched Django on all four series. None of those inputs called a whole Django filter. The [dispatcher](../src/parse/filter.rs) and [render implementations](../src/render/filters/) show 32 filters with conditional whole-filter paths. Examples below assume stock registrations. A replacement supplied by a library can use Python regardless of the input.
 
 | Filters | Examples of what can trigger Django |
 |---|---|
-| `title`, `phone2numeric` | Unmatched title mappings such as Greek iota subscripts, or non-ASCII telephone text |
+| `title`, `phone2numeric` | Unmatched title mappings such as Greek iota subscripts, or telephone text outside U+0000 through U+052F |
 | `center`, `ljust`, `rjust` | Widths outside the supported integer path or above 1,048,576. The whole-filter path for `center` applies on Django 6+ |
 | `pluralize`, `stringformat` | Unsupported count or suffix types, format flags, conversions or values |
 | `urlencode`, `urlize`, `urlizetrunc` | Non-ASCII safe-character arguments for `urlencode`, custom string subclasses for link filters or unsupported truncation arguments |
@@ -41,24 +59,24 @@ The other 25 have no direct whole-filter fallback in the stock native renderer. 
 
 **Helper calls.** A bare Unicode domain or a bracketed link can delegate one word to Django's URLizer. HTML character truncation can call `Truncator.chars`, and date formatting can use Django's formatter. Python's `sorted` handles difficult comparisons such as NaN or very large integers mixed with floats. Normal sequence selection and pretty printing use Python's `random.choice` and `pprint.pformat`.
 
-**Loaded libraries.** The six humanize filters, the two localization filters, the three timezone filters and the four language metadata filters have guarded Django paths. Examples include an explicit argument to `intcomma`, a patched clock for `naturaltime`, subclasses, unsupported time zones and unknown language codes. Stock `admin_urlname` and `admin_urlquote` have native paths. Custom key types can send `admin_urlquote` to Django. Other admin filters such as `cell_count` are Python callbacks.
+**Loaded libraries.** The six humanize filters, the two localization filters, the three timezone filters and the four language metadata filters have guarded Django paths. Examples include a non-boolean localization argument to `intcomma`, a replacement clock outside the datetime class hierarchy for `naturaltime`, subclasses, unsupported time zones and unknown language codes. Stock `admin_urlname` and `admin_urlquote` have native paths. Custom key types can send `admin_urlquote` to Django. Other admin filters such as `cell_count` are Python callbacks.
 
 ## Template tags
 
 | Tags | What runs in Python |
 |---|---|
-| `debug` | Rust invokes Django's `DebugNode.render` directly. This call is absent from the tag counter |
+| `debug` | Rust invokes Django's `DebugNode.render` directly. The tag counter records each render |
 | `csp_nonce_attr` (6.1+) | Django's tag function runs as a simple-tag callback |
-| `querystring` | Django handles positional mappings, live Django contexts, nonstandard request data, unsupported encodings and complex values. A standard UTF-8 request with supported keyword updates has a Rust path |
+| `querystring` | Rust handles positional UTF-8 QueryDicts and Django 6 plain dictionaries. Implicit live contexts, custom mappings, unsupported encodings and complex values can use Django |
 | `regroup` | Rust groups the items. A live context or complex expression can use Django's expression resolution |
 | `url`, `static`, `cache`, `translate`, `blocktranslate` and aliases | Rust controls rendering and uses Django's resolver, storage, cache and translation services. Language and timezone overrides also use Django services |
-| `get_admin_log`, `get_flatpages` | Rust recognizes the tag and invokes Django's token compiler and Python node. These calls bypass the full-parser and tag counters |
+| `get_admin_log`, `get_flatpages` | Rust recognizes the tag and invokes Django's token compiler and Python node. The `token_compiler` and `tag` counters record these separately |
 | Admin inclusion tags, `paginator_number`, `admin_list_filter`, `add_preserved_filters` | Python functions run under Rust dispatch, including permission checks and database work |
 | Custom tags | Simple, simple-block and inclusion tags call Python. Unmarked custom compilers normally trigger Django parsing. Isolated compilers can leave the surrounding template in Rust |
 
 Rust builds the `csrf_token` input from the context. Django can supply the token through a context processor. Ordinary `for`, `if`, `with`, `include`, `extends` and `block` do not inherently require Django parsing. Their contents or referenced templates may still call Python.
 
-The [tag renderer](../src/render/tags.rs), [stock nodes](../src/render/stock.rs) and [stock compiler mapping](../src/parse/stock.rs) cover calls outside the counters. A Python call trace confirmed `DebugNode.render`, positional `querystring` and the 6.1+ CSP callback.
+The [tag renderer](../src/render/tags.rs), [stock nodes](../src/render/stock.rs) and [stock compiler mapping](../src/parse/stock.rs) show where these calls occur. The CSP callback contributes to `callback.simple_tag` on Django 6.1+.
 
 ## Reproduce
 

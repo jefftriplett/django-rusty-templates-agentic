@@ -336,3 +336,17 @@ def test_frozen_clock_used_once_per_native_filter():
     assert isinstance(django, str) and rusty == django
     assert len(calls) == 4
     assert "filter" not in report
+
+
+@pytest.mark.parametrize(
+    "value", ["１２３４５６７", "-１２３４５６７.１２", "1234.00", "-1２3４5.67"]
+)
+@pytest.mark.parametrize("language", ["en", "de"])
+def test_intcomma_preserves_version_specific_digit_grouping(value, language):
+    from django_rusty_templates import capture_fallbacks
+
+    source = "{% load humanize %}{{ value|intcomma }}|{{ value|intcomma:False }}"
+    with translation.override(language), capture_fallbacks() as report:
+        django, rusty = render_both(source, {"value": value})
+    assert isinstance(django, str) and rusty == django
+    assert "filter" not in report

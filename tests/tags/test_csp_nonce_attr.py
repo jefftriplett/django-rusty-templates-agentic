@@ -45,7 +45,9 @@ def test_nonce_attribute(debug, values, source):
     assert template._is_native
     expected = DjangoEngine(debug=debug).from_string(source).render(Context(values))
     assert template.render(values) == expected
-    assert template.render(Context(values)) == expected
+    with pytest.raises(TypeError, match="context must be a dict rather than Context"):
+        template.render(Context(values))
+    assert backend.engine.from_string(source).render(Context(values)) == expected
 
 
 @pytest.mark.skipif(VERSION < (6, 1), reason="CSP template tag requires Django 6.1")
@@ -129,7 +131,9 @@ def test_documented_nonce_flow(settings, debug, request_context, policy_mode, so
             },
         }
     )
-    template = backend.from_string(source)
+    # Only the low-level engine accepts an existing RequestContext.
+    renderer = backend.engine if request_context else backend
+    template = renderer.from_string(source)
     assert template._is_native
 
     def view(request):
