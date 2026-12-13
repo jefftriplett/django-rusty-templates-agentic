@@ -251,9 +251,7 @@ pub struct LanguageCache<T> {
 enum Key {
     /// The active translation, held so its address can't be reused.
     Translation(Gc<Py<PyAny>>),
-    /// No translation was active: `settings.LANGUAGE_CODE`, read once.
-    Default,
-    /// The language code, where the active translation can't be read.
+    /// The default language can change during a render, even while no translation is active.
     Code(Option<String>),
 }
 
@@ -273,34 +271,29 @@ impl<T> LanguageCache<T> {
         init: impl FnOnce(&Bound<'py, PyString>) -> PyResult<T>,
     ) -> PyResult<Option<&mut T>> {
         let cached = self.entry.as_ref().map(|(key, _)| key);
-        let key = match active_translation(py)? {
-            Active::Translation(translation) => match cached {
-                Some(Key::Translation(cached)) if cached.bind(py).is(&translation) => None,
-                _ => Some(Key::Translation(Gc::new_in(py, translation.unbind()))),
-            },
-            Active::Default => match cached {
-                Some(Key::Default) => None,
-                _ => Some(Key::Default),
-            },
-            Active::Unknown => {
-                let language = get_language(py)?;
-                let code = match language.cast::<PyString>() {
-                    Ok(language) => Some(language.to_str()?.to_owned()),
-                    Err(_) => None,
-                };
-                match cached {
-                    Some(Key::Code(cached)) if *cached == code => None,
-                    _ => Some(Key::Code(code)),
+        let active = active_translation(py)?;
+        if matches!((&active, cached), (Active::Translation(current), Some(Key::Translation(previous))) if previous.bind(py).is(current))
+        {
+            return Ok(self.entry.as_mut().and_then(|(_, value)| value.as_mut()));
+        }
+        let language = match active {
+            Active::Default => language_code(py)?,
+            _ => get_language(py)?,
+        };
+        let language = language.cast::<PyString>().ok();
+        let key = match active {
+            Active::Translation(translation) => {
+                Key::Translation(Gc::new_in(py, translation.unbind()))
+            }
+            Active::Default | Active::Unknown => {
+                let code = language.map(|s| s.to_str()).transpose()?;
+                if matches!(cached, Some(Key::Code(previous)) if previous.as_deref() == code) {
+                    return Ok(self.entry.as_mut().and_then(|(_, value)| value.as_mut()));
                 }
+                Key::Code(code.map(str::to_owned))
             }
         };
-        if let Some(key) = key {
-            let value = match get_language(py)?.cast::<PyString>() {
-                Ok(language) => Some(init(language)?),
-                Err(_) => None,
-            };
-            self.entry = Some((key, value));
-        }
+        self.entry = Some((key, language.map(init).transpose()?));
         Ok(self.entry.as_mut().and_then(|(_, value)| value.as_mut()))
     }
 }
