@@ -1573,14 +1573,15 @@ pub mod django_rusty_templates {
         /// compile the body a custom compiler asks for with
         /// `parser.parse(until)`, on the parser that called the compiler.
         /// `None` when Rust can't parse it natively.
-        #[pyo3(signature = (start, until, template_name=None))]
+        #[pyo3(signature = (owner, start, until, template_name=None))]
         fn _compile_body(
             &self,
+            owner: &Bound<'_, PyAny>,
             start: usize,
             until: Vec<String>,
             template_name: Option<String>,
         ) -> Option<(Template, usize, usize, usize)> {
-            let (nodes, end, source) = crate::parse::active_parse_body(start, &until)?;
+            let (nodes, end, source) = crate::parse::active_parse_body(owner, start, &until)?;
             let count = nodes.len();
             Some((
                 Template {
@@ -1614,6 +1615,7 @@ pub mod django_rusty_templates {
             template_name: Option<String>,
             filename: Option<PathBuf>,
         ) -> PyResult<Template> {
+            let edits = bumpalo::Bump::new();
             let mut parser = Parser::new(
                 py,
                 TemplateString(&source),
@@ -1633,7 +1635,7 @@ pub mod django_rusty_templates {
                     .python_nodes
                     .insert(start, (end, crate::parse::PythonNode(Gc::new(node))));
             }
-            let nodes = parser.parse().map_err(|error| {
+            let nodes = parser.parse_with_edits(&edits).map_err(|error| {
                 if parser.compiler_parser.as_ref().is_some_and(|compiler| {
                     compiler
                         .bind(py)
@@ -1655,7 +1657,7 @@ pub mod django_rusty_templates {
                 parser.compiler_parser.is_some() || !parser.python_nodes.is_empty();
             Ok(Template {
                 api: Api::Engine,
-                template: Arc::from(source),
+                template: Arc::from(parser.source()),
                 filename,
                 template_name,
                 nodes: Gc::new(nodes),
@@ -2219,6 +2221,7 @@ pub mod django_rusty_templates {
             engine: Gc<Engine>,
             compile_origin: CompileOrigin<'_>,
         ) -> PyResult<Self> {
+            let edits = bumpalo::Bump::new();
             let mut parser = Parser::new(
                 py,
                 TemplateString(template),
@@ -2230,7 +2233,7 @@ pub mod django_rusty_templates {
                 .map(|path| path.to_string_lossy().into_owned());
             parser.compile_origin = compile_origin;
             let mut python_renderer = None;
-            let parsed = parser.parse();
+            let parsed = parser.parse_with_edits(&edits);
             let nodes = match parsed {
                 Ok(nodes) => nodes,
                 Err(crate::parse::PyParseError::Unimplemented(error))

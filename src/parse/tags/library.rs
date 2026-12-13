@@ -459,7 +459,7 @@ impl<'py> Parser<'_, 'py> {
         if let Some(source) = source {
             // The compiler changed the tokens after its tag. Go on from the
             // template rebuilt from them; what came before is the same.
-            self.replace_source(source);
+            self.replace_source(&source)?;
         }
         if django_body && self.shares_parser_state(at.0 + at.1, end) {
             // Django's parser compiled these tags inside a body Rust couldn't

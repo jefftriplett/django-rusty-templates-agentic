@@ -205,7 +205,7 @@ class CompilerParser(Parser):
         if parse_until:
             start = self._tokens[-1]._rusty_start if self._tokens else self._lexed_to
             compiled = self.engine._compile_body(
-                start, list(parse_until), self.origin.template_name
+                self, start, list(parse_until), self.origin.template_name
             )
             if compiled is not None:
                 template, end, end_tag, count = compiled
