@@ -1,5 +1,10 @@
 # Third-party template libraries
 
+This survey predates 2026.12.2. The opt-in flags below describe the old
+parser. For current usage, see [custom tag compilers](../README.md#custom-tag-compilers).
+
+## Historical survey
+
 `scripts/survey_templates.py` reports how much of a package's templates Rusty
 compiles natively, which tags block the rest, and which of the package's tags
 make a user's template fall back to Django's parser. Run it in an environment
@@ -64,22 +69,3 @@ Wagtail templates compiled natively, and the rest have a `{% block %}` inside a
 custom tag's body. No compiler in these packages tripped another check. (The
 counts differ from the table because the December run covered more Wagtail
 apps and a newer allauth, 65.23.1.)
-
-Until a package opts in itself, a project can opt a tag in with the
-`isolated_tags` engine option:
-
-```python
-"OPTIONS": {
-    "isolated_tags": {
-        "crispy_forms_tags": ["crispy"],
-        "crispy_forms_field": ["crispy_field"],
-        "crispy_forms_utils": ["specialspaceless"],
-        "widget_tweaks": ["render_field"],
-    },
-}
-```
-
-Library and tag names that don't exist raise `ImproperlyConfigured`.
-
-Or it can try every custom compiler with `"isolated_tags": "auto"`, described
-in the README.

@@ -2,13 +2,15 @@
 
 ## Unreleased
 
-Custom tags now parse their bodies through the same Rust parser as the surrounding template, and the `isolated_tags` option has been removed. ([#483](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/483))
+## 2026.12.2
+
+**Upgrade note.** Remove `isolated_tags` from engine options before upgrading. Rust now parses custom tag bodies with the surrounding template by default. ([#483](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/483))
 
 Custom tag compilers now release rewritten template sources after compilation and keep nested parser callbacks isolated. ([#501](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/501))
 
-In a template with a custom node, loops that use `cycle`, `now`, `firstof`, `url`, plain simple tags and similar tags now run on native scopes, and Django's own filters stay native after an isolated custom tag: a 50-row loop with `cycle` drops from 43 µs to 16 µs. ([#474](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/474))
+In a template with a custom node, loops that use `cycle`, `now`, `firstof`, `url`, plain simple tags and similar tags now run on native scopes, and Django's own filters stay native after a custom tag. ([#474](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/474))
 
-The new `"isolated_tags": "auto"` engine option, off by default, tries every custom tag compiler as isolated and goes back to Django's parser when a compiler needs it. With it on, compiling the benchmark's mixed template takes 39 µs instead of 60 µs, against Django's 49 µs. ([#478](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/478))
+The benchmark suite now covers blank values, lazy iterables, HTML truncation and custom tags. ([#476](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/476))
 
 Use `capture_fallbacks()` to count calls from Rust to Python during compilation and rendering. Template file decoding and live context updates now follow Django more closely, and Rust handles integer keys in `dictsort` and `dictsortreversed` plus more Unicode characters in `title`. ([#490](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/490))
 

@@ -4,7 +4,7 @@ Django Rusty Templates (Agentic) is a fork of [Lily's Django Rusty Templates lib
 
 The distribution is named `django-rusty-templates-agentic` to respect the original project's PyPI namespace. It is intended as a drop-in replacement while upstream develops: Python imports remain `django_rusty_templates`, and the Django backend remains `django_rusty_templates.RustyTemplates`. Lily and the upstream contributors retain credit for the original library; see [LICENSE](LICENSE).
 
-Template compatibility is tested against Django 5.2, 6.0, 6.1, and the development version (Django's `main` branch, which will become 6.2). Django 6 requires Python 3.12 or newer. Supported templates, including `extends` and `block`, compile and execute inheritance in Rust in both debug modes. Rust manages block overrides, `block.super`, inheritance history, render state, and block scopes; ordinary variables read native context storage. Python contexts are exported at callback, signal, loader, and unsupported-template boundaries. A compatibility bridge preserves mixed native/custom-template inheritance. Partial templates and fully custom Python tag compilers use Django's parser/node interoperability layer. In both debug modes, mixed templates compile supported loops, conditions, variables, includes, URLs and standard helper tags into Rust regions. Opaque custom nodes execute against the original live Django Context at explicit AST boundaries; mixed inheritance keeps its Django block protocol. In debug mode, errors inside a region report the failing token of the full template, as Django does. On the development version, `{% now %}` format variables and filters also render natively. Block tags can span several lines there too, as Django 6.2 allows, and the transitional `allow_multiline_tags` engine option turns that off. See [CONTRIBUTING.md](CONTRIBUTING.md) for local conformance checks.
+Template compatibility is tested against Django 5.2, 6.0, 6.1, and the development version (Django's `main` branch, which will become 6.2). Django 6 requires Python 3.12 or newer. Supported templates, including `extends` and `block`, compile and execute inheritance in Rust in both debug modes. Rust manages block overrides, `block.super`, inheritance history, render state, and block scopes; ordinary variables read native context storage. Python contexts are exported at callback, signal, loader, and unsupported-template boundaries. A compatibility bridge preserves mixed native/custom-template inheritance. Rust parses custom tag bodies by default and calls Python for the custom compiler and node. In both debug modes, mixed templates compile supported loops, conditions, variables, includes, URLs and standard helper tags into Rust regions. Opaque custom nodes execute against the original live Django Context at explicit AST boundaries; mixed inheritance keeps its Django block protocol. In debug mode, errors inside a region report the failing token of the full template, as Django does. On the development version, `{% now %}` format variables and filters also render natively. Block tags can span several lines there too, as Django 6.2 allows, and the transitional `allow_multiline_tags` engine option turns that off. See [CONTRIBUTING.md](CONTRIBUTING.md) for local conformance checks.
 
 To measure inheritance compilation separately from warm rendering and uncached loading plus rendering, run `uv run maturin develop --release` followed by `uv run python scripts/benchmark_inheritance.py`. The benchmark checks output equality and compares Django, native compilation, and the hybrid parser path on a synthetic template; it does not measure application request latency.
 
@@ -16,7 +16,7 @@ To measure inheritance compilation separately from warm rendering and uncached l
 
 ## Versioning
 
-Releases use calendar versioning: `YYYY.MM.INCR`, with the increment starting at `1` each month. The current package version is `2026.12.1`.
+Releases use calendar versioning: `YYYY.MM.INCR`, with the increment starting at `1` each month. The current package version is `2026.12.2`.
 
 To release, run `just release-prepare` from a clean `main` checkout. It uses
 [bumpver](https://github.com/mbarkhau/bumpver) to pick the next version, updates
@@ -114,7 +114,7 @@ See [Inspecting templates](#inspecting-templates) for parser decisions and the [
 | `django.contrib` | Admin simple tags and filters such as `cell_count` | The two stock admin URL filters have native paths. See [Django contrib apps](#django-contrib-apps). |
 | Your project | Custom filters and tags | See below. |
 
-Custom filters run in Python and are called as Django calls them: `is_safe`, `needs_autoescape` and `expects_localtime` are honoured, and quoted string arguments arrive as `SafeString`. `simple_tag` and `inclusion_tag` tags are called from Rust. Custom compilers normally trigger hybrid parsing. [Isolated compilers](#isolating-custom-tag-compilers) let Rust keep parsing the surrounding template.
+Custom filters run in Python and are called as Django calls them: `is_safe`, `needs_autoescape` and `expects_localtime` are honoured, and quoted string arguments arrive as `SafeString`. `simple_tag` and `inclusion_tag` tags are called from Rust. See [custom tag compilers](#custom-tag-compilers) for the parser API and upgrade instructions.
 
 **Native parsing with Django calls.** These tags use Django services or Python implementations during rendering.
 
@@ -247,16 +247,14 @@ and its one-based `line`. Version-specific variable syntax reports no tag
 location. Inspection loads tag libraries but does not compile a Python fallback
 tree or render the template; a native report does not imply zero Python callbacks.
 
-To survey every template an installed package ships, and the tags that would
-make your templates fall back, see
-[Third-party template libraries](docs/third-party-templates.md). It has results
-for crispy-forms, allauth, Wagtail, debug-toolbar, compressor and widget-tweaks.
+Inspection stops at a custom compiler without running it. Use
+`capture_fallbacks()` during actual compilation to see whether Django parsed
+the full template. The [third-party library survey](docs/third-party-templates.md)
+records results from before the parser change.
 
-Mixed templates expose the original nodes through `template.nodelist` for Django
-inspection and direct indexing. `template.nodelist.rendering_nodes` contains the
-compiled runtime regions. Inspecting Python nodes does not mean their render
-methods execute; the component regression tests disable those methods to verify
-Rust dispatch. Region source spans preserve UTF-8 offsets without rewriting tags.
+`template.nodelist` exposes Django nodes for inspection. Building that tree
+can run custom compilers again. Rendering a native template uses the compiled
+Rust nodes and does not request the inspection tree.
 
 ### Measuring Python fallbacks
 
@@ -289,7 +287,7 @@ They omit template source, context values and filenames.
 | Category | What it counts |
 |---|---|
 | `dispatch` | Filter evaluations through Rust's filter dispatcher, including callbacks and fallbacks |
-| `parser` | Attempts to compile a full template with Django or invoke an isolated compiler. A failed isolation attempt can trigger both |
+| `parser` | Full Django parser calls and Python custom compiler calls, counted separately |
 | `token_compiler` | Calls to Django to compile `get_admin_log` and `get_flatpages` |
 | `filter`, `tag` | Whole Django filter calls, `querystring` fallbacks and Django renders of `debug`, `get_admin_log` and `get_flatpages` |
 | `helper` | Selected smaller calls such as `regroup.expression` (once per grouping operation), `urlizer.word`, `Truncator.chars`, `dateformat`, `sorted`, `random.choice` and `pprint.pformat` |
@@ -308,108 +306,18 @@ to `scripts/run_django_test_suite.py`. The `runtime_handoffs` field aggregates
 the runner's main thread. The separate `fallbacks` field still drives the
 per-test parser allowlist.
 
-### Isolating custom tag compilers
+### Custom tag compilers
 
-Rust can keep the surrounding template native while Django compiles an opaque
-custom tag and the body it consumes. A compiler can opt in with
-`compile_tag.rusty_isolated_compiler = True` (set the attribute on the registered
-compiler function, or on a callable compiler object). For example:
+**Upgrading to 2026.12.2** — Remove `isolated_tags` from your backend’s
+`OPTIONS` or direct `Engine` arguments. The `rusty_isolated_compiler`
+attribute is no longer needed.
 
-```python
-@register.tag("card")
-def compile_card(parser, token):
-    body = parser.parse(("endcard",))
-    parser.delete_first_token()
-    return CardNode(body)
+Register tags with Django’s `Library.tag` as usual. Rust calls the Python
+compiler and can parse its body when the compiler calls `parser.parse()`
+with end tags. The compiler can inspect `parser.command_stack`, read the
+selected loader through `parser.origin.loader` and edit pending tokens.
+Python nodes receive the live Django context when they render.
 
-compile_card.rusty_isolated_compiler = True
-```
-
-A project can opt in tags from packages it doesn't control with the
-`isolated_tags` engine option. It maps a library's load name (or a `builtins`
-module path) to the tags to opt in, for that engine only:
-
-```python
-TEMPLATES = [
-    {
-        "BACKEND": "django_rusty_templates.RustyTemplates",
-        "OPTIONS": {
-            "isolated_tags": {
-                "crispy_forms_tags": ["crispy"],
-                "crispy_forms_field": ["crispy_field"],
-                "crispy_forms_utils": ["specialspaceless"],
-                "widget_tweaks": ["render_field"],
-            },
-        },
-    },
-]
-```
-
-The engine raises `ImproperlyConfigured` for a library or tag that doesn't
-exist, so a typo or a renamed tag doesn't quietly fall back to Django's parser.
-It also refuses tags whose compiler sets `rusty_requires_full_parser`.
-
-Opt in only when the compiler uses the parser within its consumed span. The
-adapter supports nested `parse()`, `compile_filter()`, `next_token()`,
-`prepend_token()`, `delete_first_token()`, loaded tags and filters, custom parser
-attributes, and `extra_data`. It preserves tokens, line numbers, DEBUG positions,
-origin source names and template names, compiled node identities, and Django
-context scopes during rendering.
-Native nodes surrounding the custom span never enter Django's parser. A load
-inside the opaque body also makes its filters available to following native
-nodes. New or replacement custom compilers installed through `parser.tags` must
-opt in too; registering an incompatible compiler raises a clear error instead
-of rerunning the first compiler on the compatibility path.
-
-Leave the compiler unannotated when it inspects prior native nodes, depends on
-`command_stack` outside its own body, reads `parser.origin.loader`, rewrites
-future tokens, returns inheritance
-or `must_be_first` nodes, or changes how native built-in tags compile. The full
-Django parser remains the default for such compilers. An opted-in tag works in
-templates that use `extends`, `block`, `cycle` or partials, as long as its body
-contains none of those tags. If its body does contain one, Django's parser
-compiles the whole template instead, and the compiler runs a second time. Mixed opted-in and unannotated custom tags
-are checked before compilation so the opted-in compiler isn't called twice.
-`Engine.explain_template()` reports custom compiler boundaries without executing
-compilers. Explicit `.nodelist` inspection of a complex template still parses a
-separate Django tree and may invoke compilers again; its nodes are distinct from
-the nodes used for rendering. Rendering never requests this inspection tree.
-
-#### Trying every compiler: `"isolated_tags": "auto"`
-
-Instead of listing tags, a project can ask the engine to try every custom
-compiler as isolated:
-
-```python
-"OPTIONS": {"isolated_tags": "auto"},
-```
-
-It is off by default. With it, a compiler nobody opted in is watched while it
-runs, and its template goes back to Django's parser when the compiler:
-
-- reads `parser.command_stack`, which lacks the enclosing native block tags;
-- reads `parser.origin.loader`;
-- replaces `parser.tokens`, reorders it, adds a token of its own, or changes
-  the contents of a token it leaves for the rest of the template;
-- returns an `ExtendsNode`, a `BlockNode` or a `must_be_first` node, or calls
-  Django's `block` or `cycle` compiler under another tag name;
-- registers a compiler under a built-in tag's name, or one that sets
-  `rusty_requires_full_parser`.
-
-A template that uses a tag whose compiler sets `rusty_requires_full_parser`
-isn't tried at all.
-
-When a custom compiler changes the token stream, Rusty keeps the parsed nodes
-so recompiling from the original text cannot undo the edit. A compiler can
-also read the selected loader through `parser.origin.loader`.
-
-Going back to Django's parser compiles the template again, so every custom
-compiler that already ran for it runs a second time. A compiler that counts its
-calls or fills a registry at compile time will see both. The watch can't see a
-compiler that learns about the rest of the template some other way, such as a
-module-level variable set by an earlier tag, and it checks compilation only: a
-tag whose node renders differently outside Django's parser isn't detected.
-Compare your pages with and without the option before relying on it.
-`scripts/survey_templates.py --try-auto` reports which of a package's
-templates stay native with it.
-
+If a compiler requires Django’s full parser, set
+`rusty_requires_full_parser = True` on the registered compiler function.
+Check rendered output and compiler side effects when upgrading.
