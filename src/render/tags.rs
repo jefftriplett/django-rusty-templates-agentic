@@ -1102,7 +1102,9 @@ impl Render for Tag {
                 }
                 context.require_live(py)?;
                 let python_context = context.django_context(py)?;
-                if let Some(request) = &context.request {
+                if context.formatting_context.is_none()
+                    && let Some(request) = &context.request
+                {
                     python_context.setattr("request", request.bind(py))?;
                 }
                 args.push_front(python_context);
@@ -1166,6 +1168,29 @@ impl For {
         self.render_rows(py, template, context, rendered, list)
     }
 
+    #[inline]
+    fn render_iteration(
+        &self,
+        py: Python<'_>,
+        template: TemplateString<'_>,
+        context: &mut Context,
+        rendered: &mut String,
+        join: &mut super::JoinResults,
+        index: usize,
+    ) -> super::RenderIntoResult {
+        let offset = index * self.body.len();
+        if self.callback_free || !context.deferring_live() && !context.can_start_native_run() {
+            for (body_index, node) in self.body.iter().enumerate() {
+                join.collect(
+                    offset + body_index,
+                    node.render_into(py, template, context, rendered),
+                )?;
+            }
+            return Ok(());
+        }
+        join.render_nodes(py, template, context, rendered, &self.body, offset)
+    }
+
     fn render_rows(
         &self,
         py: Python<'_>,
@@ -1189,14 +1214,7 @@ impl For {
                     template,
                 )?;
                 context.sync_loop_context(py, index == 0)?;
-                join.render_nodes(
-                    py,
-                    template,
-                    context,
-                    rendered,
-                    &self.body,
-                    index * self.body.len(),
-                )?;
+                self.render_iteration(py, template, context, rendered, &mut join, index)?;
                 context.increment_for_loop();
             }
             Ok(())
@@ -1250,14 +1268,7 @@ impl For {
                 let c = PyString::new(py, c.encode_utf8(&mut utf8));
                 context.push_variable(variable.clone(), c.into_any(), index);
                 context.sync_loop_context(py, index == 0)?;
-                join.render_nodes(
-                    py,
-                    template,
-                    context,
-                    rendered,
-                    &self.body,
-                    index * self.body.len(),
-                )?;
+                self.render_iteration(py, template, context, rendered, &mut join, index)?;
                 context.increment_for_loop();
             }
             Ok(())
@@ -2015,10 +2026,10 @@ fn native_querystring<'py>(
         if context.formatting_context.is_some() {
             return Ok(None);
         }
-        let Some(request) = &context.request else {
+        let Some(request) = context.query_request(py)? else {
             return Ok(None);
         };
-        let Ok(get) = request.bind(py).getattr(intern!(py, "GET")) else {
+        let Ok(get) = request.getattr(intern!(py, "GET")) else {
             return Ok(None);
         };
         Some(get)

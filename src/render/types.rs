@@ -793,8 +793,26 @@ impl Context {
         ))
     }
 
+    pub(crate) fn can_start_native_run(&self) -> bool {
+        self.live_refs.is_some() && self.formatting_context.is_some()
+    }
+
     pub(crate) fn deferring_live(&self) -> bool {
         matches!(self.mixed, MixedRender::Pending) || self.shadow.is_some()
+    }
+
+    pub(crate) fn query_request<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        if let Some(shadow) = &self.shadow {
+            // A previous Python node may have replaced or removed the request.
+            return shadow.live.bind(py).getattr_opt(intern!(py, "request"));
+        }
+        Ok(self
+            .request
+            .as_ref()
+            .map(|request| request.bind(py).clone()))
     }
 
     /// Install only the scopes opened since the last observable boundary.
@@ -825,9 +843,8 @@ impl Context {
             let live = DJANGO_CONTEXT
                 .import(py, "django.template.context", "Context")?
                 .call((&base,), Some(&kwargs))?;
-            live.getattr("dicts")?
-                .cast::<PyList>()?
-                .append(PyDict::new(py))?;
+            // The base is already private. Keep assignments in this layer
+            // so a callback can delete a name set before the first export.
             if let Some(request) = &self.request {
                 live.setattr("request", request)?;
             }
