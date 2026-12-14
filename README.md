@@ -250,7 +250,7 @@ tree or render the template; a native report does not imply zero Python callback
 Inspection stops at a custom compiler without running it. Use
 `capture_fallbacks()` during actual compilation to see whether Django parsed
 the full template. The [third-party library survey](docs/third-party-templates.md)
-records results from before the parser change.
+compares static inspection with actual parser calls for 784 templates.
 
 `template.nodelist` exposes Django nodes for inspection. Building that tree
 can run custom compilers again. Rendering a native template uses the compiled
