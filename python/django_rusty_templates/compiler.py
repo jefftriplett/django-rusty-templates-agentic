@@ -11,6 +11,7 @@ from functools import wraps
 from django.template.base import NodeList, Parser, Token, TokenType
 from django.template.defaulttags import load
 from django.template import Origin
+from django.utils.safestring import SafeString
 
 from .django_rusty_templates import _record_body_inspection
 from .diagnostics import (
@@ -82,7 +83,9 @@ class NativeBody(NodeList):
         if self._built:
             # A compiler can also mutate an individual node after indexing.
             return super().render(context)
-        return self.template._render_fragment(context)
+        # Django NodeList.render marks the joined output safe after each
+        # variable has already passed through its own escaping rules.
+        return SafeString(self.template._render_fragment(context))
 
     def _build(self):
         if self._built:

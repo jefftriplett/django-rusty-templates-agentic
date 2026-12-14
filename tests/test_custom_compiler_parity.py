@@ -415,3 +415,26 @@ def test_inspection_reuses_nested_block_nodes(calls):
     for engine in (DjangoEngine, Engine):
         created.clear()
         assert outcome(engine, source, calls) == ("[inspect:é[child:x][child:2]]", [])
+
+
+def test_fragment_body_preserves_django_escaping(calls):
+    from django.utils.safestring import SafeString
+
+    class Fragment(Node):
+        def __init__(self, nodes):
+            self.nodelist = nodes
+
+        def render(self, context):
+            rendered = self.nodelist.render(context)
+            assert isinstance(rendered, SafeString)
+            context["header"] = rendered
+            return ""
+
+    def fragment(parser, token):
+        return Fragment(body(parser, "fragment"))
+
+    sys.modules[MODULE].register.tag("fragment", fragment)
+    source = "{% load auto %}{% fragment %}<b>{{ x }}</b>{% endfragment %}{{ header }}"
+    for engine in (DjangoEngine, Engine):
+        template = engine(libraries=LIBRARIES).from_string(source)
+        assert template.render(Context({"x": "a < b"})) == "<b>a &lt; b</b>"
