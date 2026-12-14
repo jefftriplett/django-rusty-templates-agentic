@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Custom tag bodies now honor node edits, avoid duplicate compiler calls, share template source storage and preserve escaping in Wagtail fragments. ([#510](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/510))
+
+The third-party template survey now reports Python compiler calls and full Django parses separately from static inspection. ([#512](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/512))
+
 ## 2026.12.2
 
 **Upgrade note.** Remove `isolated_tags` from engine options before upgrading. Rust now parses custom tag bodies with the surrounding template by default. ([#483](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/483))
