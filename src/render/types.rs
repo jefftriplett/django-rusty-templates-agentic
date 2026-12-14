@@ -898,6 +898,9 @@ impl Context {
         result?;
         cleanup?;
         let after = live.bind(py).call_method0("flatten")?;
+        // A callback may have deleted a native assignment, or restored its
+        // original value. Neither change appears in a diff of surviving keys.
+        self.refresh_assignments(py, &after)?;
         for (key, value) in after.cast::<PyDict>().map_err(PyErr::from)? {
             if let Ok(name) = key.extract::<String>()
                 && before

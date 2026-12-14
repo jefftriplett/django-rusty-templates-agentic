@@ -523,4 +523,6 @@ def test_callback_can_delete_an_assignment_made_before_export():
         DjangoEngine(libraries=LIBRARIES).from_string(source).render(Context(values()))
     )
     template = Engine(libraries=LIBRARIES).from_string(source)
-    assert template.render(values()) == expected == "gone[opaque]"
+    data = values()
+    assert template.render(data) == expected == "gone[opaque]"
+    assert "saved" not in data
