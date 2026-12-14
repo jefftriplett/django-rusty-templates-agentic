@@ -287,7 +287,7 @@ They omit template source, context values and filenames.
 | Category | What it counts |
 |---|---|
 | `dispatch` | Filter evaluations through Rust's filter dispatcher, including callbacks and fallbacks |
-| `parser` | Full Django parser calls and Python custom compiler calls, counted separately |
+| `parser` | Full Django parser calls (`django`), Python custom compilers (`custom_compiler`) and Django node lists built for custom bodies (`body_inspection`) |
 | `token_compiler` | Calls to Django to compile `get_admin_log` and `get_flatpages` |
 | `filter`, `tag` | Whole Django filter calls, `querystring` fallbacks and Django renders of `debug`, `get_admin_log` and `get_flatpages` |
 | `helper` | Selected smaller calls such as `regroup.expression` (once per grouping operation), `urlizer.word`, `Truncator.chars`, `dateformat`, `sorted`, `random.choice` and `pprint.pformat` |
@@ -317,6 +317,10 @@ compiler and can parse its body when the compiler calls `parser.parse()`
 with end tags. The compiler can inspect `parser.command_stack`, read the
 selected loader through `parser.origin.loader` and edit pending tokens.
 Python nodes receive the live Django context when they render.
+
+A simple truth test on a custom body keeps the native renderer. Inspecting
+or changing its nodes builds a Django `NodeList` once, reusing nested custom
+nodes. Rendering then follows that list so changes to nodes take effect.
 
 If a compiler requires Django’s full parser, set
 `rusty_requires_full_parser = True` on the registered compiler function.

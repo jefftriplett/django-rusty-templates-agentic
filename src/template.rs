@@ -39,6 +39,11 @@ pub mod django_rusty_templates {
     import_exception!(django.urls, NoReverseMatch);
 
     #[pyfunction]
+    fn _record_body_inspection() {
+        crate::fallbacks::record("parser", "body_inspection");
+    }
+
+    #[pyfunction]
     fn _start_fallbacks() {
         crate::fallbacks::start();
     }

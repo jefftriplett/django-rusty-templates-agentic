@@ -331,3 +331,87 @@ def test_edited_sources_outlive_compilation():
             template.render({"row": index})
             == f"é[rewrite:]rewritten[rewrite:]rewritten{index}"
         )
+
+
+@pytest.mark.parametrize(
+    "operation, expected",
+    [
+        ("bool", "a[mark:]b"),
+        ("len", "a[mark:]b"),
+        ("append", "a[mark:]b!"),
+        ("replace", "x[mark:]b"),
+        ("delete", "ab"),
+        ("reverse", "b[mark:]a"),
+        ("slice", "a!"),
+        ("clear", ""),
+        ("extend", "a[mark:]b!!"),
+        ("edit", "A[mark:]b"),
+    ],
+)
+def test_body_list_operations_match_django(calls, operation, expected):
+    from django.template.base import TextNode
+
+    from django_rusty_templates import capture_fallbacks
+
+    def change(parser, token):
+        nodes = body(parser, "change")
+        if operation == "bool":
+            assert nodes
+        elif operation == "len":
+            assert len(nodes) == len(list(nodes)) == 3
+        elif operation == "append":
+            nodes.append(TextNode("!"))
+        elif operation == "replace":
+            nodes[0] = TextNode("x")
+        elif operation == "delete":
+            del nodes[1]
+        elif operation == "reverse":
+            nodes.reverse()
+        elif operation == "slice":
+            nodes[1:] = [TextNode("!")]
+        elif operation == "clear":
+            nodes.clear()
+            assert not nodes
+        elif operation == "extend":
+            nodes += [TextNode("!"), TextNode("!")]
+        elif operation == "edit":
+            nodes[0].s = "A"
+        return EchoNode("change", nodes)
+
+    sys.modules[MODULE].register.tag("change", change)
+    source = "{% load auto %}{% change %}a{% mark %}b{% endchange %}"
+    reference = outcome(DjangoEngine, source, calls)
+    with capture_fallbacks() as report:
+        assert (
+            outcome(Engine, source, calls)
+            == reference
+            == (f"[change:{expected}]", ["mark"])
+        )
+    assert report["parser"].get("body_inspection", 0) == int(operation != "bool")
+    assert "django" not in report["parser"]
+
+
+def test_inspection_reuses_nested_block_nodes(calls):
+    created = []
+
+    def child(parser, token):
+        node = EchoNode("child", body(parser, "child"))
+        created.append(node)
+        return node
+
+    def inspect(parser, token):
+        nodes = body(parser, "inspect")
+        assert nodes.get_nodes_by_type(EchoNode) == created
+        assert len(created) == 2
+        return EchoNode("inspect", nodes)
+
+    register = sys.modules[MODULE].register
+    register.tag("child", child)
+    register.tag("inspect", inspect)
+    source = (
+        "{% load auto %}{% inspect %}é{% if on %}{% child %}{{ row }}{% endchild %}"
+        "{% endif %}{% child %}2{% endchild %}{% endinspect %}"
+    )
+    for engine in (DjangoEngine, Engine):
+        created.clear()
+        assert outcome(engine, source, calls) == ("[inspect:é[child:x][child:2]]", [])
