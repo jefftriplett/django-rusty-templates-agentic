@@ -2,7 +2,7 @@
 
 How much faster Rusty renders depends on what your templates do. Templates made of loops, variables, built-in filters, inheritance and includes run in Rust and are several times faster than Django. Work that stays in Python runs at Python speed: your own tags and filters, model methods, and some inputs that are handed to Django. Rusty also has costs Django doesn't, so a few cases are slower.
 
-The numbers below come from `scripts/benchmark_summary.py` and `scripts/benchmark_realistic_page.py`. They were measured on an Apple Silicon Mac with Python 3.15, Django 5.2.17 and a release build. Times are per render, best of 7 runs, and both engines produce the same output in every case. They are synthetic template timings, not HTTP request timings. Your own numbers will differ, so measure your own pages (see [Measuring your own project](#measuring-your-own-project)).
+Except for the separate mixed-template measurements below, these numbers come from `scripts/benchmark_summary.py` and `scripts/benchmark_realistic_page.py`. They were measured on an Apple Silicon Mac with Python 3.15, Django 5.2.17 and a release build. Times are per render, best of 7 runs, and both engines produce the same output in every case. They are synthetic template timings, not HTTP request timings. Your own numbers will differ, so measure your own pages (see [Measuring your own project](#measuring-your-own-project)).
 
 ## Where it is faster
 
@@ -16,8 +16,6 @@ Warm renders with the cached loader, which both backends use by default when you
 | 200 model-style objects: properties, methods, related attributes | 1,612 µs | 263 µs | 6.1× |
 | `urlize` on 200 email addresses | 2,519 µs | 245 µs | 10.3× |
 | `intcomma` on 200 integers (`{% load humanize %}`) | 1,007 µs | 115 µs | 8.7× |
-| Custom filter on each of 200 rows | 331 µs | 63 µs | 5.3× |
-| Mixed template: one custom `Node` tag, rest native | 1,922 µs | 516 µs | 3.7× |
 | Tiny template, two variables | 5.0 µs | 1.8 µs | 2.7× |
 | Tiny template, 100 context keys | 4.6 µs | 1.8 µs | 2.5× |
 | Tiny template, 500 context keys | 4.6 µs | 2.7 µs | 1.7× |
@@ -32,16 +30,37 @@ Compiling is also much faster, which matters for the first request after a deplo
 | Inheritance page | 50 µs | 3.6 µs | 14× |
 | Tiny template | 9.1 µs | 1.2 µs | 8× |
 
-`DEBUG = True` warm renders are as fast as non-debug ones: 13.7× for the table, 3.7× for the mixed template.
+## Mixed templates and Python callbacks
 
-## Where it is not faster
+Rust parses custom tag bodies by default and calls the registered Python compiler.
+When a dictionary supplies the context, a skipped custom node can avoid creating
+a Django context altogether. A callback that keeps a reference to the context
+can observe later bindings, so those scopes stay live.
 
-| Scenario | Django | Rusty | Speedup |
-|---|---|---|---|
-| Compile a mixed template (custom `Node` tag) | 46 µs | 69 µs | 0.66× |
-| Custom `simple_tag` on each of 200 rows | 332 µs | 189 µs | 1.8× |
+These measurements use Python 3.13, Django 5.2.20 and local release builds on
+Apple Silicon. Each time is the mean of two runs of
+`scripts/benchmark_summary.py --number 60 --repeat 7`, using the best of seven
+batches per run. We reversed the build order for the second run. Renders use the warm cached loader.
+The last column compares Django with the updated Rusty build.
 
-- **Mixed templates compile slower.** A custom tag with its own compile function makes the template "mixed". Django's parser then builds that template, and Rust compiles the native regions on top. Warm renders are still several times faster, so this only matters without the cached loader.
+| Scenario | Django | Rusty before #514 | Rusty after #514 | Speedup vs Django |
+|---|---:|---:|---:|---:|
+| Custom node in a skipped branch | 6.1 µs | 5.5 µs | 0.8 µs | ~7.6× |
+| Custom node followed by 200 includes with a loop counter | 1,230 µs | 153 µs | 93 µs | 13.2× |
+| Custom node followed by `regroup` and `firstof` | 161 µs | 156 µs | 44 µs | 3.7× |
+| Custom node followed by 200 rows of filters | 2,024 µs | 201 µs | 197 µs | 10.2× |
+| Custom `simple_tag` on every row | 326 µs | 45 µs | 47 µs | 7.0× |
+| Custom filter on every row | 347 µs | 49 µs | 49 µs | 7.1× |
+
+The small differences for custom tags and filters varied between runs. In a
+separate check with eight runs per build, both changed by less than 1%.
+
+Compiling the mixed template with the custom node and filters took 27.4 µs
+in Rusty and 49.2 µs in Django. A compiler that explicitly requires the full
+Django parser takes a different path. See [custom tag compilers](../../README.md#custom-tag-compilers).
+
+## Where Python still does the work
+
 - **Inputs handed to Django.** A few filters hand unusual input to Django, which then runs at Django's speed. For example, `urlize` leaves non-ASCII words to Django's `urlizer`, and on Django 6.0+ also `www.` links while `URLIZE_ASSUME_HTTPS` is off. The README lists these fallbacks under "What is ported".
 - **Python callbacks.** Custom tags and filters run in Python. Simple tags gain least, because each call goes from Rust into Python and back.
 
@@ -61,7 +80,7 @@ Pages that do little else besides rendering gain the most: large lists, tables, 
 Things that affect what you will see:
 
 - **Keep the cached loader.** Both backends wrap their loaders in it unless you set `loaders` yourself. Without it, every render reads and compiles the template, though Rusty compiles native templates much faster.
-- **Check which templates are native.** `engine.explain_template(source)` reports `native`, `hybrid` or `unsupported` and the first blocker; see [Inspecting templates](../../README.md#inspecting-templates). Hybrid templates still render faster, but compile slower.
+- **Check which templates are native.** `engine.explain_template(source)` reports `native`, `hybrid` or `unsupported` and the first blocker; see [Inspecting templates](../../README.md#inspecting-templates). Measure compilation and rendering separately for hybrid templates.
 - **Hot custom tags and filters stay in Python.** If profiling shows one custom filter or tag dominating, moving its work into the view, or using a built-in, gains more than the engine can.
 - **Database queries triggered from templates** take the same time with either engine, for example a lazy queryset first evaluated in `{% for %}`.
 - **Memory.** In `benchmark_realistic_page.py`, after the first window, Rusty's traced Python memory grew 1.5–4 KB per window, about the same with 200 or 1,000 renders per window. So it isn't growing with each render. Django's grew under 1 KB. A discarded Rusty engine retains less Python memory than Django's (about 1,000 vs 1,400 bytes). `tracemalloc` doesn't see Rust's own allocations, so watch process memory in long-running workers too.
