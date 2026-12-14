@@ -4,8 +4,7 @@ Each scenario renders through the `DjangoTemplates` and `RustyTemplates`
 backends with filesystem loaders, checks that both produce the same output,
 then times them alternately. Scenarios cover where Rusty is fastest (native
 loops, filters, inheritance), where Python code dominates (custom tags and
-filters, model methods), mixed templates that use Django's parser for a custom
-tag, and loading without the cached loader.
+filters, model methods), mixed templates with Python nodes, and loading without the cached loader.
 
 Build a release extension first (`uv run maturin develop --release`). Results
 are synthetic render timings, not HTTP request measurements; see
@@ -63,6 +62,18 @@ TEMPLATES = {
         "{% load bench %}{% for row in rows %}<li>{{ row.name|shout }}</li>{% endfor %}"
     ),
     "urlize.html": "{% for row in rows %}<p>{{ row.email|urlize }}</p>{% endfor %}",
+    "mixed_skipped.html": (
+        "{% load bench %}{% if missing %}{% opaque %}{% endif %}{{ title }}"
+    ),
+    "mixed_item.html": "{{ row.name }}",
+    "mixed_include.html": (
+        "{% load bench %}{% opaque %}{% for row in rows %}"
+        "{{ forloop.counter }}:{% include 'mixed_item.html' %}{% endfor %}"
+    ),
+    "mixed_assign.html": (
+        "{% load bench %}{% opaque %}{% regroup rows by active as groups %}"
+        "{% firstof title subtitle as heading %}{{ heading }} {{ groups|length }}"
+    ),
     "mixed.html": (
         "{% load bench %}{% opaque %}<table>{% for row in rows %}<tr>"
         "<td>{{ row.name|title }}</td><td>{{ row.email|lower }}</td>"
@@ -107,6 +118,13 @@ SCENARIOS = [
     ("urlize on email addresses", "urlize.html", "links built natively"),
     ("custom simple_tag per row", "simple_tags.html", "Python tag calls"),
     ("custom filter per row", "custom_filters.html", "Python filter calls"),
+    ("skipped custom node", "mixed_skipped.html", "a callback in an untaken branch"),
+    ("mixed loop with include", "mixed_include.html", "a counter before each include"),
+    (
+        "mixed assignments",
+        "mixed_assign.html",
+        "regroup and firstof after a custom node",
+    ),
     ("mixed template", "mixed.html", "one custom Node tag, rest native"),
     (
         "filters on blank values and objects",

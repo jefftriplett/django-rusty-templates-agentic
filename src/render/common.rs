@@ -652,7 +652,12 @@ impl Render for TokenTree {
     ) -> super::RenderIntoResult {
         match self {
             Self::Text(text) => output.push_str(template.content(text.at)),
-            Self::Tag(tag) => return tag.render_into(py, template, context, output),
+            Self::Tag(tag) => {
+                if context.deferring_live() && tag.observes_context() {
+                    context.require_live(py)?;
+                }
+                return tag.render_into(py, template, context, output);
+            }
             Self::Variable(variable) => {
                 if let Some(value) = resolve_output_variable(variable, py, template, context)? {
                     value.render_into(context, output)?;
@@ -687,7 +692,12 @@ impl Render for TokenTree {
             }
             Self::Int(n) => Ok(render_int(n, context)?.into()),
             Self::Float(f) => Content::Float(*f).render(context).map_err(Into::into),
-            Self::Tag(tag) => tag.render(py, template, context),
+            Self::Tag(tag) => {
+                if context.deferring_live() && tag.observes_context() {
+                    context.require_live(py)?;
+                }
+                tag.render(py, template, context)
+            }
             Self::Variable(variable) => {
                 match resolve_output_variable(variable, py, template, context)? {
                     Some(value) => value.render(context).map_err(Into::into),

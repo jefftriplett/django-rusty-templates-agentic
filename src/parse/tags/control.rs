@@ -508,16 +508,9 @@ impl Parser<'_, '_> {
 /// native lookups, and only scope it with push/pop pairs that end inside
 /// them. Python can't observe their scopes, so they need no live layers.
 pub fn callback_free(nodes: &[TokenTree]) -> bool {
-    nodes.iter().all(|node| match node {
-        TokenTree::Text(_)
-        | TokenTree::LiteralText(_)
-        | TokenTree::TranslatedText(_)
-        | TokenTree::Int(_)
-        | TokenTree::Float(_)
-        | TokenTree::Variable(_)
-        | TokenTree::ForVariable(_)
-        | TokenTree::Filter(_) => true,
-        TokenTree::Tag(tag) => match tag.as_ref() {
+    nodes.iter().all(|node| match node.as_tag() {
+        None => true,
+        Some(tag) => match tag {
             Tag::If { truthy, falsey, .. } => {
                 callback_free(truthy) && falsey.as_deref().is_none_or(callback_free)
             }
@@ -528,28 +521,47 @@ pub fn callback_free(nodes: &[TokenTree]) -> bool {
             | Tag::Spaceless(nodes)
             | Tag::Verbatim(nodes) => callback_free(nodes),
             Tag::IfChanged { truthy, falsey, .. } => callback_free(truthy) && callback_free(falsey),
-            Tag::Comment(_)
-            | Tag::Load
-            | Tag::TemplateTag(_)
-            | Tag::Lorem(_)
-            | Tag::Now(_)
-            | Tag::FirstOf(_)
-            | Tag::WidthRatio { .. }
-            | Tag::CsrfToken(_)
-            | Tag::Url(_)
-            | Tag::Regroup(_)
-            | Tag::ResetCycle(_)
-            // A named cycle writes to the nearest scope that has its name,
-            // which may be a layer of the Django `Context`.
-            | Tag::Cycle(Cycle::Simple(_)) => true,
-            // The function gets only its arguments. `shadowed` has checked
-            // that no value Python holds leads back to the `Context`.
-            Tag::SimpleTag(tag) => !tag.takes_context,
-            Tag::Stock { node, .. } => matches!(
+            Tag::Include(_) => false, // inspect the resolved child at render time
+            Tag::SimpleBlockTag(tag) => !tag.takes_context && callback_free(&tag.nodes),
+            _ => !tag.observes_context(),
+        },
+    })
+}
+
+impl Tag {
+    /// Whether this tag itself needs live bindings. Containers defer the
+    /// decision to the children that actually render.
+    pub(crate) fn observes_context(&self) -> bool {
+        match self {
+            Self::SimpleTag(tag) => tag.takes_context,
+            Self::SimpleBlockTag(tag) => tag.takes_context,
+            Self::Stock { node, .. } => !matches!(
                 node.as_ref(),
                 StockNode::Static { .. } | StockNode::Prefix { .. } | StockNode::Translate { .. }
             ),
-            _ => false,
-        },
-    })
+            Self::Regroup(group) => group.lookup.is_none(),
+            Self::Comment(_)
+            | Self::Load
+            | Self::TemplateTag(_)
+            | Self::Lorem(_)
+            | Self::Now(_)
+            | Self::FirstOf(_)
+            | Self::WidthRatio { .. }
+            | Self::CsrfToken(_)
+            | Self::Url(_)
+            | Self::QueryString(_)
+            | Self::ResetCycle(_)
+            | Self::Cycle(Cycle::Simple(_))
+            | Self::If { .. }
+            | Self::IfChanged { .. }
+            | Self::For(_)
+            | Self::With { .. }
+            | Self::Autoescape { .. }
+            | Self::FilterBlock { .. }
+            | Self::Spaceless(_)
+            | Self::Verbatim(_)
+            | Self::Include(_) => false,
+            _ => true,
+        }
+    }
 }

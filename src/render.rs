@@ -21,6 +21,7 @@ use pyo3::prelude::*;
 use dtl_lexer::types::TemplateString;
 
 use crate::error::{PyRenderError, join_type_error};
+use crate::parse::{Tag, TokenTree};
 use types::{Content, Context};
 
 pub type ResolveResult<'t, 'py> = Result<Option<Content<'t, 'py>>, PyRenderError>;
@@ -136,10 +137,7 @@ where
     }
 }
 
-impl<T> Render for Vec<T>
-where
-    T: Render,
-{
+impl Render for Vec<TokenTree> {
     fn render<'t>(
         &self,
         py: Python<'_>,
@@ -172,10 +170,55 @@ where
         output: &mut String,
     ) -> RenderIntoResult {
         let mut join = JoinResults::default();
-        for (index, node) in self.iter().enumerate() {
-            join.collect(index, node.render_into(py, template, context, output))?;
-        }
+        join.render_nodes(py, template, context, output, self, 0)?;
         join.finish(py)
+    }
+}
+
+impl JoinResults {
+    pub(crate) fn render_nodes(
+        &mut self,
+        py: Python<'_>,
+        template: TemplateString<'_>,
+        context: &mut Context,
+        output: &mut String,
+        nodes: &[TokenTree],
+        offset: usize,
+    ) -> RenderIntoResult {
+        let mut index = 0;
+        while let Some(node) = nodes.get(index) {
+            if !context.can_start_native_run() || node.as_tag().is_some_and(Tag::observes_context) {
+                self.collect(
+                    offset + index,
+                    node.render_into(py, template, context, output),
+                )?;
+                index += 1;
+                continue;
+            }
+            // Test reachability once per run, including when Python has
+            // retained the context. A child can promote its parent scopes.
+            let mut run = |context: &mut Context| -> RenderIntoResult {
+                let native = context.formatting_context.is_none();
+                while let Some(next) = nodes.get(index) {
+                    if next.as_tag().is_some_and(Tag::observes_context) {
+                        break;
+                    }
+                    self.collect(
+                        offset + index,
+                        next.render_into(py, template, context, output),
+                    )?;
+                    index += 1;
+                    if native && context.formatting_context.is_some() {
+                        break;
+                    }
+                }
+                Ok(())
+            };
+            context
+                .shadowed(py, &mut run)?
+                .unwrap_or_else(|| run(context))?;
+        }
+        Ok(())
     }
 }
 

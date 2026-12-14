@@ -64,6 +64,16 @@ def build_library():
     def seen(context, name):
         return str(context.get(name))
 
+    @register.simple_tag(takes_context=True)
+    def replace_request(context, request):
+        context.request = request
+        return ""
+
+    @register.simple_tag(takes_context=True)
+    def discard_saved(context):
+        del context["saved"]
+        return ""
+
     @register.filter
     def lower(value):
         return f"custom({value})"
@@ -361,3 +371,158 @@ def test_warm_include_loop(child):
         assert len(calls) >= len(values()["rows"])
     else:
         assert len(calls) < len(values()["rows"])
+
+
+@pytest.mark.parametrize("prefix", ["", "{% opaque %}"])
+def test_skipped_callback_and_cold_dynamic_include_stay_native(prefix):
+    from django_rusty_templates import capture_fallbacks
+
+    options = dict(
+        libraries=LIBRARIES,
+        loaders=[("django.template.loaders.locmem.Loader", {"item": "{{ label }}"})],
+    )
+    source = (
+        "{% load live %}"
+        + prefix
+        + "{% regroup rows by kind as groups %}{{ groups|length }}"
+        "{% for row in rows %}{{ forloop.counter }}:"
+        "{% with label=row.name %}{% include child %}"
+        "{% if missing %}{% seen 'label' %}{% opaque %}{% endif %}{% endwith %}"
+        "{% firstof row.name as saved %}{{ saved }}{% endfor %}"
+    )
+    data = dict(values(), child="item")
+    expected = DjangoEngine(**options).from_string(source).render(Context(data))
+    template = Engine(**options).from_string(source)
+    with capture_fallbacks() as report:
+        output, calls = python_calls(
+            lambda: template.render(data), {"push", "begin_render"}
+        )
+    assert output == expected
+    assert calls == (["begin_render", "push"] if prefix else [])
+    assert report.get("context", {}).get("export", 0) == int(bool(prefix))
+    assert "regroup.expression" not in report.get("helper", {})
+    assert "render_value_in_context" not in report.get("format", {})
+
+
+@pytest.mark.parametrize("prefix", ["", "{% opaque %}"])
+def test_first_observer_mid_loop_preserves_scopes_and_state(prefix):
+    source = (
+        "{% load live %}" + prefix + "{% firstof x as saved %}{% for row in rows %}"
+        "{% cycle 'a' 'b' 'c' %}{% ifchanged row.kind %}new{% endifchanged %}"
+        "{% with x=row.name %}{% autoescape off %}"
+        "{% if forloop.counter == 2 %}{% stash %}{% seen 'x' %}{% endif %}"
+        "{{ x }}{% endautoescape %}{% endwith %}"
+        "{{ forloop.counter }}{{ x }}{% endfor %}{% seen 'saved' %}"
+    )
+    outputs = []
+    for engine in (DjangoEngine, Engine):
+        STASH.clear()
+        template = engine(libraries=LIBRARIES).from_string(source)
+        data = values()
+        outputs.append(
+            template.render(Context(data) if engine is DjangoEngine else data)
+        )
+        retained = STASH["context"]
+        assert retained.autoescape
+        assert retained["x"] == "outer"
+        assert "row" not in retained and "forloop" not in retained
+    assert outputs[1] == outputs[0]
+
+
+@pytest.mark.parametrize("prefix", ["", "{% opaque %}"])
+def test_dynamic_include_activates_live_loop_only_at_observer(prefix):
+    options = dict(
+        libraries=LIBRARIES,
+        loaders=[
+            (
+                "django.template.loaders.locmem.Loader",
+                {
+                    "plain": "{{ label }}",
+                    "observer": "{% load live %}{% seen 'label' %}{% seen 'item' %}{{ forloop.counter }}",
+                },
+            )
+        ],
+    )
+    source = (
+        "{% load live %}" + prefix + "{% for item in children %}"
+        "{% include item with label=forloop.counter %}{% endfor %}{{ item }}{{ label }}"
+    )
+    data = {"children": ["plain", "observer", "plain"]}
+    expected = DjangoEngine(**options).from_string(source).render(Context(data))
+    template = Engine(**options).from_string(source)
+    assert template.render(data) == expected
+    assert template.render(data) == expected
+
+
+def test_native_run_assignments_visible_to_next_callback():
+    from django_rusty_templates import capture_fallbacks
+
+    source = (
+        LOAD + "{% firstof x as saved %}{% seen 'saved' %}"
+        "{% regroup rows by kind as groups %}{% seen 'groups' %}"
+    )
+    expected = (
+        DjangoEngine(libraries=LIBRARIES).from_string(source).render(Context(values()))
+    )
+    template = Engine(libraries=LIBRARIES).from_string(source)
+    with capture_fallbacks() as report:
+        assert template.render(values()) == expected
+    assert "regroup.expression" not in report.get("helper", {})
+    assert "render_value_in_context" not in report.get("format", {})
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_querystring_reads_the_current_request_without_a_tag_fallback(replace):
+    from django.template import RequestContext
+    from django.test import RequestFactory
+
+    from django_rusty_templates import capture_fallbacks
+
+    source = LOAD + ("{% replace_request alternate %}" if replace else "")
+    source += "{% querystring page=3 as link %}{% seen 'link' %}"
+    data = {"alternate": RequestFactory().get("/?q=blue&page=2")}
+    request = RequestFactory().get("/?q=red&page=1")
+    expected = (
+        DjangoEngine(libraries=LIBRARIES)
+        .from_string(source)
+        .render(RequestContext(request, data))
+    )
+    template = Engine(libraries=LIBRARIES).from_string(source)
+    with capture_fallbacks() as report:
+        assert template.render(data, request=request) == expected
+    assert "querystring" not in report.get("tag", {})
+
+
+def test_error_unwinds_exported_loop_and_with_scopes():
+    source = (
+        "{% load live %}{% for row in rows %}{% with x=row.name %}"
+        "{% stash %}{{ fail }}{% endwith %}{% endfor %}"
+    )
+
+    def fail():
+        assert STASH["context"]["forloop"]["counter"] == 1
+        assert STASH["context"]["x"] == "<a>"
+        raise RuntimeError("stop here")
+
+    template = Engine(libraries=LIBRARIES).from_string(source)
+    with pytest.raises(RuntimeError, match="stop here"):
+        template.render(dict(values(), fail=fail))
+    retained = STASH["context"]
+    assert retained["x"] == "outer"
+    assert retained.template is None
+    assert retained.render_context.template is None
+    assert "row" not in retained and "forloop" not in retained
+
+
+def test_callback_can_delete_an_assignment_made_before_export():
+    source = (
+        "{% load live %}{% firstof x as saved %}{% discard_saved %}"
+        "{{ saved|default:'gone' }}{% opaque %}"
+    )
+    expected = (
+        DjangoEngine(libraries=LIBRARIES).from_string(source).render(Context(values()))
+    )
+    template = Engine(libraries=LIBRARIES).from_string(source)
+    data = values()
+    assert template.render(data) == expected == "gone[opaque]"
+    assert "saved" not in data

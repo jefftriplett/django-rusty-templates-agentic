@@ -26,8 +26,8 @@ pub mod django_rusty_templates {
         AppDirsLoader, CachedLoader, ExternalLoader, FileSystemLoader, Loader, LocMemLoader, Lookup,
     };
     use crate::parse::{Fallback, Parser, PartialDefinition, Tag, TokenTree};
+    use crate::render::RenderResult;
     use crate::render::types::{Context, PyContext};
-    use crate::render::{Render, RenderResult};
     use crate::utils::PyResultMethods;
     use dtl_lexer::types::TemplateString;
 
@@ -2640,6 +2640,18 @@ pub mod django_rusty_templates {
                     signal.call_method("send", (), Some(&kwargs))?;
                 }
             }
+            // A caller-owned Context or inheritance chain can already be
+            // observed. Only a private root can postpone binding its stack.
+            if self.has_python_callbacks
+                && context.current_template.is_none()
+                && context.callback_input.is_none()
+                && context.formatting_context.is_none()
+                && !self.has_inheritance()
+            {
+                return context.render_mixed(py, |context| {
+                    self.render_body_with_owner_into(py, &self.nodes, context, output, owner)
+                });
+            }
             if context.formatting_context.is_none() && self.has_python_callbacks {
                 let direct_input =
                     context.current_template.is_none() && context.callback_input.is_some();
@@ -2760,58 +2772,27 @@ pub mod django_rusty_templates {
             let result = (|| {
                 let template = TemplateString(&self.template);
                 let mut join = crate::render::JoinResults::default();
-                let mut index = 0;
-                let mut run_end = 0;
-                while let Some(node) = nodes.get(index) {
-                    // A sequence of output expressions has no assignments.
-                    // Read formatting flags once if Python cannot reach the
-                    // context. Short runs cost less than the reference check.
-                    let mut result = None;
-                    if context.formatting_context.is_some()
-                        && index >= run_end
-                        && nodes.len() - index >= 8
-                        && !matches!(node, TokenTree::Tag(_))
-                    {
-                        run_end = index
-                            + nodes[index..]
-                                .iter()
-                                .take_while(|n| !matches!(n, TokenTree::Tag(_)))
-                                .count();
-                        if run_end - index >= 8 {
-                            result = context.shadowed(py, |context| {
-                                for next in &nodes[index..run_end] {
-                                    next.render_into(py, template, context, output)?;
-                                }
-                                index = run_end - 1;
+                match join.render_nodes(py, template, context, output, nodes, 0) {
+                    Err(PyRenderError::PyErr(error)) => {
+                        if self.engine.debug.load(Ordering::Relaxed) && !self.interop_fragment {
+                            let _ = (|| -> PyResult<()> {
+                                py.import("django_rusty_templates.diagnostics")?
+                                    .getattr("attach_debug")?
+                                    .call1((
+                                        self.template.as_ref(),
+                                        error.value(py),
+                                        self.filename
+                                            .as_ref()
+                                            .map(|path| path.to_string_lossy().into_owned()),
+                                        self.engine.allow_multiline_tags,
+                                    ))?;
                                 Ok(())
-                            })?;
+                            })();
                         }
+                        return Err(error.into());
                     }
-                    match result.unwrap_or_else(|| node.render_into(py, template, context, output))
-                    {
-                        Err(PyRenderError::InvalidTagResult(value)) => join.push(index, value),
-                        Err(PyRenderError::PyErr(error)) => {
-                            if self.engine.debug.load(Ordering::Relaxed) && !self.interop_fragment {
-                                let _ = (|| -> PyResult<()> {
-                                    py.import("django_rusty_templates.diagnostics")?
-                                        .getattr("attach_debug")?
-                                        .call1((
-                                            self.template.as_ref(),
-                                            error.value(py),
-                                            self.filename
-                                                .as_ref()
-                                                .map(|path| path.to_string_lossy().into_owned()),
-                                            self.engine.allow_multiline_tags,
-                                        ))?;
-                                    Ok(())
-                                })();
-                            }
-                            return Err(error.into());
-                        }
-                        Err(error) => return Err(self.render_error(error).into()),
-                        Ok(()) => {}
-                    }
-                    index += 1;
+                    Err(error) => return Err(self.render_error(error).into()),
+                    Ok(()) => {}
                 }
                 join.finish(py)
             })();
