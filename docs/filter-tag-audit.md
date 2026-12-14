@@ -2,6 +2,8 @@
 
 Measured the Python extension at `cfc4da0` on 2026-12-12 and repeated the audit on 2026-12-13. The browser build has different coverage. A native parse can still invoke a Django filter, Python node, helper or service at render time.
 
+The measurements below predate the unified parser. See the [third-party survey](third-party-templates.md) for newer compilation results.
+
 ## Baseline handoffs
 
 The unchanged upstream template, loader, admin, contrib and applicable CSP tests passed on Python 3.13.16. The counters cover the runner's main thread. They count calls, so a loop can contribute many calls from one template.
@@ -72,7 +74,7 @@ The other 25 have no direct whole-filter fallback in the stock native renderer. 
 | `url`, `static`, `cache`, `translate`, `blocktranslate` and aliases | Rust controls rendering and uses Django's resolver, storage, cache and translation services. Language and timezone overrides also use Django services |
 | `get_admin_log`, `get_flatpages` | Rust recognizes the tag and invokes Django's token compiler and Python node. The `token_compiler` and `tag` counters record these separately |
 | Admin inclusion tags, `paginator_number`, `admin_list_filter`, `add_preserved_filters` | Python functions run under Rust dispatch, including permission checks and database work |
-| Custom tags | Simple, simple-block and inclusion tags call Python. Unmarked custom compilers normally trigger Django parsing. Isolated compilers can leave the surrounding template in Rust |
+| Custom tags | Simple, simple-block and inclusion tags call Python. Since 2026.12.2, Rust normally parses the surrounding template and custom tag bodies. A compiler can still request the full Django parser |
 
 Rust builds the `csrf_token` input from the context. Django can supply the token through a context processor. Ordinary `for`, `if`, `with`, `include`, `extends` and `block` do not inherently require Django parsing. Their contents or referenced templates may still call Python.
 
