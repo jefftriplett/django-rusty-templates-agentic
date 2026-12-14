@@ -6,11 +6,14 @@ It never parses the native prefix or trailing native nodes.
 """
 
 import re
+from functools import wraps
 
 from django.template.base import NodeList, Parser, Token, TokenType
 from django.template.defaulttags import load
 from django.template import Origin
+from django.utils.safestring import SafeString
 
+from .django_rusty_templates import _record_body_inspection
 from .diagnostics import (
     allows_multiline_tags,
     annotate_syntax_error,
@@ -19,66 +22,112 @@ from .diagnostics import (
 )
 
 
+class _BodyParser(Parser):
+    """Build Django nodes for inspection without rerunning nested compilers."""
+
+    def __init__(self, parser, tokens, compiled):
+        super().__init__(tokens, parser.libraries, origin=parser.origin)
+        self.tags = parser.tags.copy()
+        self.filters = parser.filters.copy()
+        self.extra_data = parser.extra_data.copy()
+        self._compiled = compiled
+
+    def next_token(self):
+        token = super().next_token()
+        saved = self._compiled.get(token._rusty_start)
+        if saved is not None:
+            # Let Django put the original node in the right place, including
+            # inside stock blocks. Its custom compiler already consumed this span.
+            node, end = saved
+            name = token.contents.split()[0]
+            original = self.tags.get(name)
+
+            def reuse(parser, token):
+                if original is None:
+                    del parser.tags[name]
+                else:
+                    parser.tags[name] = original
+                while parser.tokens and parser.tokens[-1]._rusty_start < end:
+                    parser.tokens.pop()
+                return node
+
+            self.tags[name] = reuse
+        return token
+
+
+def _materialized(method):
+    """List methods implemented in C can bypass __iter__ and __getitem__."""
+
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        self._build()
+        return method(self, *args, **kwargs)
+
+    return call
+
+
 class NativeBody(NodeList):
-    """The body a compiler asked for. Rust compiled it and renders it.
+    """Render directly in Rust until a compiler needs Django's mutable nodes."""
 
-    A compiler, or the node it returns, may also look at the body's nodes:
-    index it, iterate it, or search it by node type. Django's nodes are built
-    for that on first use, from the same tokens the compiler saw.
-    """
-
-    def __init__(self, template, parser, start, end, tokens, count):
+    def __init__(self, template, parser, start, end, tokens, count, compiled):
         super().__init__()
         self.template = template
         self._count = count
         self._parser = parser
         self._span = (start, end)
         self._body_tokens = tokens
+        self._compiled = compiled
         self._built = False
 
     def render(self, context):
-        return self.template._render_fragment(context)
+        if self._built:
+            # A compiler can also mutate an individual node after indexing.
+            return super().render(context)
+        # Django NodeList.render marks the joined output safe after each
+        # variable has already passed through its own escaping rules.
+        return SafeString(self.template._render_fragment(context))
 
     def _build(self):
         if self._built:
             return
-        self._built = True
         parser = self._parser
         tokens = self._body_tokens
         if tokens is None:
             tokens = parser._lex(*self._span)
-        body = Parser(tokens, origin=parser.origin)
-        body.tags = parser.tags
-        body.filters = parser.filters
-        body.extra_data = parser.extra_data
-        nodes = body.parse()
+        _record_body_inspection()
+        nodes = _BodyParser(parser, tokens, self._compiled).parse()
         self.contains_nontext = nodes.contains_nontext
         list.extend(self, nodes)
+        self._built = True
+        self._body_tokens = self._compiled = self._parser = None
 
     def __bool__(self):
-        # `nodelist or NodeList()` is a common test. Answer it without
-        # building Django's nodes, which would compile nested tags again.
-        return self._count > 0
+        # A truth test alone must not force a second parse.
+        return list.__len__(self) > 0 if self._built else self._count > 0
 
-    def __len__(self):
-        self._build()
-        return list.__len__(self)
-
-    def __iter__(self):
-        self._build()
-        return list.__iter__(self)
-
-    def __getitem__(self, index):
-        self._build()
-        return list.__getitem__(self, index)
-
-    def __contains__(self, node):
-        self._build()
-        return list.__contains__(self, node)
-
-    def __reversed__(self):
-        self._build()
-        return list.__reversed__(self)
+    __len__ = _materialized(list.__len__)
+    __iter__ = _materialized(list.__iter__)
+    __getitem__ = _materialized(list.__getitem__)
+    __setitem__ = _materialized(list.__setitem__)
+    __delitem__ = _materialized(list.__delitem__)
+    __contains__ = _materialized(list.__contains__)
+    __reversed__ = _materialized(list.__reversed__)
+    __iadd__ = _materialized(list.__iadd__)
+    __imul__ = _materialized(list.__imul__)
+    __add__ = _materialized(list.__add__)
+    __mul__ = _materialized(list.__mul__)
+    __rmul__ = _materialized(list.__rmul__)
+    append = _materialized(list.append)
+    clear = _materialized(list.clear)
+    copy = _materialized(list.copy)
+    count = _materialized(list.count)
+    extend = _materialized(list.extend)
+    index = _materialized(list.index)
+    insert = _materialized(list.insert)
+    pop = _materialized(list.pop)
+    remove = _materialized(list.remove)
+    reverse = _materialized(list.reverse)
+    sort = _materialized(list.sort)
 
 
 class CompilerParser(Parser):
@@ -106,6 +155,7 @@ class CompilerParser(Parser):
         self._source_bytes = source.encode()
         self._lexed_to = 0
         self.completed_spans = []
+        self._body_nodes = None
         self.compiler_failed = False
 
     # `tokens` is what a compiler sees. Rust has pointed out only
@@ -204,9 +254,14 @@ class CompilerParser(Parser):
         # Django's parser, so it renders natively.
         if parse_until:
             start = self._tokens[-1]._rusty_start if self._tokens else self._lexed_to
-            compiled = self.engine._compile_body(
-                self, start, list(parse_until), self.origin.template_name
-            )
+            previous = self._body_nodes
+            self._body_nodes = nested = {}
+            try:
+                compiled = self.engine._compile_body(
+                    self, start, list(parse_until), self.origin.template_name
+                )
+            finally:
+                self._body_nodes = previous
             if compiled is not None:
                 template, end, end_tag, count = compiled
                 # The body's tokens, when the compiler has already seen all of
@@ -225,7 +280,7 @@ class CompilerParser(Parser):
                     self._tokens[:] = self._lex(end, end_tag)
                     self._lexed_to = end_tag
                 return NativeBody(
-                    template, self, start, end, body if seen else None, count
+                    template, self, start, end, body if seen else None, count, nested
                 )
         self._fill()
         self._django_body = True
@@ -316,13 +371,15 @@ class CompilerParser(Parser):
         if self._changed():
             # Rust reads the rest of the template from the tokens left here.
             source = self._regenerate()
-            self.completed_spans.append((byte_start, self.end))
-            return node, self.end, source, self._django_body
-        # delete_first_token() deliberately doesn't use next_token() in Django.
-        # The first still-pending token provides the exact consumed boundary.
-        end = self._tokens[-1]._rusty_start if self._tokens else self._lexed_to
+            end = self.end
+        else:
+            source = None
+            # Django's delete_first_token() bypasses next_token().
+            end = self._tokens[-1]._rusty_start if self._tokens else self._lexed_to
+        if self._body_nodes is not None:
+            self._body_nodes[byte_start] = (node, end)
         self.completed_spans.append((byte_start, end))
-        return node, end, None, self._django_body
+        return node, end, source, self._django_body
 
     def canonical_error(self, native_error):
         """Validate outer syntax without executing completed compilers again."""
