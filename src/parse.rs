@@ -37,7 +37,7 @@ use pyo3::sync::PyOnceLock;
 use dtl_lexer::common::{
     Number, get_all_at, python_number, text_content_at, translated_text_content_at,
 };
-use dtl_lexer::core::{Lexer, TokenType};
+use dtl_lexer::core::{Lexer, Token, TokenType};
 use dtl_lexer::tag::common::{TagElementToken, TagElementTokenType};
 use dtl_lexer::tag::include::{IncludeTemplateToken, IncludeTemplateTokenType};
 use dtl_lexer::tag::kwarg::TagElementKwargToken;
@@ -567,6 +567,35 @@ impl<'t, 'py> Parser<'t, 'py> {
         result
     }
 
+    /// All three loops dispatch the same tokens. Their end-tag and
+    /// error handling differs because custom tags leave the end tag unread.
+    fn parse_token(
+        &mut self,
+        token: &Token,
+    ) -> Result<Option<Either<TokenTree, EndTag>>, PyParseError> {
+        if let Some((end, node)) = self.python_nodes.get(&token.at.0) {
+            self.skip_until = *end;
+            return Ok(Some(Either::Left(TokenTree::tag(Tag::PythonNode(
+                node.clone(),
+            )))));
+        }
+        let node = match token.token_type {
+            TokenType::Text => TokenTree::Text(Text::new(token.at)),
+            TokenType::Comment => return Ok(None),
+            TokenType::Variable => self.parse_variable_output(
+                token.content(self.template),
+                token.at,
+                token.trimmed_at().0,
+            )?,
+            TokenType::Tag => {
+                return self
+                    .parse_tag(token.content(self.template), token.at)
+                    .map(Some);
+            }
+        };
+        Ok(Some(Either::Left(node)))
+    }
+
     fn parse_body_nodes(
         &mut self,
         start: usize,
@@ -581,27 +610,18 @@ impl<'t, 'py> Parser<'t, 'py> {
             if token.at.0 < start || token.at.0 < self.skip_until {
                 continue;
             }
-            let node = match token.token_type {
-                TokenType::Text => TokenTree::Text(Text::new(token.at)),
-                TokenType::Comment => continue,
-                TokenType::Variable => self.parse_variable_output(
-                    token.content(self.template),
-                    token.at,
-                    token.trimmed_at().0,
-                )?,
-                TokenType::Tag => {
-                    let content = token.content(self.template);
-                    let name = content.split_whitespace().next();
-                    if name.is_some_and(|name| until.iter().any(|end| end == name)) {
-                        self.lexer = before;
-                        nodes.shrink_to_fit();
-                        return Ok((nodes, token.at));
-                    }
-                    match self.parse_tag(content, token.at)? {
-                        Either::Left(token_tree) => token_tree,
-                        Either::Right(_) => return Err(Unimplemented::FullyCustomTag.into()),
-                    }
-                }
+            if token.token_type == TokenType::Tag
+                && let Some(name) = token.content(self.template).split_whitespace().next()
+                && until.iter().any(|end| end == name)
+            {
+                self.lexer = before;
+                nodes.shrink_to_fit();
+                return Ok((nodes, token.at));
+            }
+            let node = match self.parse_token(&token)? {
+                None => continue,
+                Some(Either::Left(node)) => node,
+                Some(Either::Right(_)) => return Err(Unimplemented::FullyCustomTag.into()),
             };
             self.nontext |= !matches!(node, TokenTree::Text(_));
             nodes.push(node);
@@ -628,29 +648,16 @@ impl<'t, 'py> Parser<'t, 'py> {
             if token.at.0 < self.skip_until {
                 continue;
             }
-            if let Some((end, node)) = self.python_nodes.get(&token.at.0) {
-                self.skip_until = *end;
-                nodes.push(TokenTree::tag(Tag::PythonNode(node.clone())));
-                continue;
-            }
-            let node = match token.token_type {
-                TokenType::Text => TokenTree::Text(Text::new(token.at)),
-                TokenType::Comment => continue,
-                TokenType::Variable => self.parse_variable_output(
-                    token.content(self.template),
-                    token.at,
-                    token.trimmed_at().0,
-                )?,
-                TokenType::Tag => match self.parse_tag(token.content(self.template), token.at)? {
-                    Either::Left(token_tree) => token_tree,
-                    Either::Right(end_tag) => {
-                        return Err(ParseError::UnexpectedEndTag {
-                            at: end_tag.at.into(),
-                            unexpected: end_tag.as_cow(),
-                        }
-                        .into());
+            let node = match self.parse_token(&token)? {
+                None => continue,
+                Some(Either::Left(node)) => node,
+                Some(Either::Right(end_tag)) => {
+                    return Err(ParseError::UnexpectedEndTag {
+                        at: end_tag.at.into(),
+                        unexpected: end_tag.as_cow(),
                     }
-                },
+                    .into());
+                }
             };
             Self::check_extends_first(&nodes, &node)?;
             self.nontext |= !matches!(node, TokenTree::Text(_));
@@ -692,39 +699,26 @@ impl<'t, 'py> Parser<'t, 'py> {
             if token.at.0 < self.skip_until {
                 continue;
             }
-            if let Some((end, node)) = self.python_nodes.get(&token.at.0) {
-                self.skip_until = *end;
-                nodes.push(TokenTree::tag(Tag::PythonNode(node.clone())));
-                continue;
-            }
-            let node = match token.token_type {
-                TokenType::Text => TokenTree::Text(Text::new(token.at)),
-                TokenType::Comment => continue,
-                TokenType::Variable => self.parse_variable_output(
-                    token.content(self.template),
-                    token.at,
-                    token.trimmed_at().0,
-                )?,
-                TokenType::Tag => match self.parse_tag(token.content(self.template), token.at)? {
-                    Either::Left(token_tree) => token_tree,
-                    Either::Right(end_tag) => {
-                        if until.contains(&end_tag.end) {
-                            nodes.shrink_to_fit();
-                            return Ok((nodes, end_tag));
-                        }
-                        return Err(ParseError::WrongEndTag {
-                            expected: until
-                                .iter()
-                                .map(EndTagType::as_cow)
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                            unexpected: end_tag.as_cow(),
-                            at: end_tag.at.into(),
-                            start_at: start_at.into(),
-                        }
-                        .into());
+            let node = match self.parse_token(&token)? {
+                None => continue,
+                Some(Either::Left(node)) => node,
+                Some(Either::Right(end_tag)) => {
+                    if until.contains(&end_tag.end) {
+                        nodes.shrink_to_fit();
+                        return Ok((nodes, end_tag));
                     }
-                },
+                    return Err(ParseError::WrongEndTag {
+                        expected: until
+                            .iter()
+                            .map(EndTagType::as_cow)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        unexpected: end_tag.as_cow(),
+                        at: end_tag.at.into(),
+                        start_at: start_at.into(),
+                    }
+                    .into());
+                }
             };
             Self::check_extends_first(&nodes, &node)?;
             self.nontext |= !matches!(node, TokenTree::Text(_));
