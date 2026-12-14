@@ -136,10 +136,7 @@ where
     }
 }
 
-impl<T> Render for Vec<T>
-where
-    T: Render,
-{
+impl Render for Vec<crate::parse::TokenTree> {
     fn render<'t>(
         &self,
         py: Python<'_>,
@@ -172,10 +169,58 @@ where
         output: &mut String,
     ) -> RenderIntoResult {
         let mut join = JoinResults::default();
-        for (index, node) in self.iter().enumerate() {
-            join.collect(index, node.render_into(py, template, context, output))?;
-        }
+        join.render_nodes(py, template, context, output, self, 0)?;
         join.finish(py)
+    }
+}
+
+impl JoinResults {
+    pub(crate) fn render_nodes(
+        &mut self,
+        py: Python<'_>,
+        template: TemplateString<'_>,
+        context: &mut Context,
+        output: &mut String,
+        nodes: &[crate::parse::TokenTree],
+        offset: usize,
+    ) -> RenderIntoResult {
+        let mut index = 0;
+        while let Some(node) = nodes.get(index) {
+            if context.live_refs.is_some()
+                && context.formatting_context.is_some()
+                && !node
+                    .as_tag()
+                    .is_some_and(crate::parse::Tag::observes_context)
+                && let Some(result) = context.shadowed(py, |context| {
+                    while let Some(next) = nodes.get(index) {
+                        if next
+                            .as_tag()
+                            .is_some_and(crate::parse::Tag::observes_context)
+                        {
+                            break;
+                        }
+                        self.collect(
+                            offset + index,
+                            next.render_into(py, template, context, output),
+                        )?;
+                        index += 1;
+                        if context.formatting_context.is_some() {
+                            break;
+                        }
+                    }
+                    Ok::<_, PyRenderError>(())
+                })?
+            {
+                result?;
+                continue;
+            }
+            self.collect(
+                offset + index,
+                node.render_into(py, template, context, output),
+            )?;
+            index += 1;
+        }
+        Ok(())
     }
 }
 

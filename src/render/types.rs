@@ -163,10 +163,20 @@ impl Trace for ForLoop {
     }
 }
 
-/// A live render's Django `Context`, set aside while a callback-free loop
-/// renders natively. Python can't see the loop's scopes, so names bound since
-/// `names`/`loops` were the depths resolve natively; every other name is read
-/// from the live context, where callbacks may have changed it.
+/// The binding and snapshot used to finish a privately owned mixed render.
+#[derive(Debug, Default)]
+enum MixedRender {
+    #[default]
+    None,
+    Pending,
+    Active {
+        scope: Py<PyAny>,
+        before: Py<PyDict>,
+    },
+}
+
+/// Names bound after these depths resolve natively. Read all other names
+/// from the live context, where callbacks may have changed them.
 #[derive(Debug)]
 struct Shadow {
     live: Py<PyAny>,
@@ -221,7 +231,10 @@ pub struct Context {
     pub format_values: bool,
     pub instrument_render: bool,
     pub formatting_context: Option<Py<PyAny>>,
-    // Set while a callback-free loop of a live render runs on native scopes.
+    // A mixed root with dict input owns its context. Delay creating it until
+    // a node needs it, then close its render scope at the root, even on error.
+    mixed: MixedRender,
+    // Set while a live render runs on native scopes.
     shadow: Option<Shadow>,
     // For a live context this render created, how many references Python
     // might use to reach it once installed (`live::outside_references`).
@@ -311,6 +324,10 @@ impl Trace for Context {
         self.loops.trace(visit)?;
         self.request.trace(visit)?;
         self.formatting_context.trace(visit)?;
+        if let MixedRender::Active { scope, before } = &self.mixed {
+            scope.trace(visit)?;
+            before.trace(visit)?;
+        }
         if let Some(shadow) = &self.shadow {
             shadow.live.trace(visit)?;
         }
@@ -384,6 +401,7 @@ impl Context {
             format_values: false,
             instrument_render: true,
             formatting_context: None,
+            mixed: MixedRender::None,
             shadow: None,
             live_refs: None,
             live_methods: Cell::new(None),
@@ -478,6 +496,7 @@ impl Context {
             format_values: self.format_values,
             instrument_render: self.instrument_render,
             formatting_context: self.formatting_context.as_ref().map(|v| v.clone_ref(py)),
+            mixed: MixedRender::None,
             shadow: self.shadow.as_ref().map(|shadow| Shadow {
                 live: shadow.live.clone_ref(py),
                 names: shadow.names,
@@ -774,8 +793,109 @@ impl Context {
         ))
     }
 
-    /// Render `render` on native scopes over this live render's Django
-    /// `Context`, for nodes that never hand the context to Python. Returns
+    pub(crate) fn deferring_live(&self) -> bool {
+        matches!(self.mixed, MixedRender::Pending) || self.shadow.is_some()
+    }
+
+    /// Install only the scopes opened since the last observable boundary.
+    /// The live loop renderer uses one layer for both the counter and names.
+    pub(crate) fn require_live(&mut self, py: Python<'_>) -> PyResult<()> {
+        if !self.deferring_live() {
+            return Ok(());
+        }
+        let start = self.shadow.as_ref().map_or(0, |s| s.names);
+        let layers = if self.names.len() > start {
+            self.layers(py)?
+        } else {
+            Vec::new()
+        };
+        let live = if let Some(shadow) = self.shadow.take() {
+            shadow.live.into_bound(py)
+        } else {
+            let base = if layers.is_empty() {
+                self.as_dict(py)?
+            } else {
+                layers[1].1.clone()
+            };
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("autoescape", self.autoescape)?;
+            kwargs.set_item("use_l10n", self.use_l10n)?;
+            kwargs.set_item("use_tz", self.use_tz)?;
+            crate::fallbacks::record("context", "export");
+            let live = DJANGO_CONTEXT
+                .import(py, "django.template.context", "Context")?
+                .call((&base,), Some(&kwargs))?;
+            live.getattr("dicts")?
+                .cast::<PyList>()?
+                .append(PyDict::new(py))?;
+            if let Some(request) = &self.request {
+                live.setattr("request", request)?;
+            }
+            let root = self.root_template.as_ref().expect("mixed template root");
+            let scope = py
+                .import("django_rusty_templates.compiler")?
+                .getattr("begin_render")?
+                .call1((&live, Py::new(py, root.as_ref().clone())?))?;
+            self.live_refs = super::live::outside_references(&live)?;
+            self.mixed = MixedRender::Active {
+                scope: scope.unbind(),
+                before: base.copy()?.unbind(),
+            };
+            live
+        };
+        self.formatting_context = Some(live.clone().unbind());
+        live.setattr("autoescape", self.autoescape)?;
+        let mut previous = None;
+        for (layer, values) in layers {
+            if let Layer::Scope(index) = layer
+                && index >= start
+            {
+                if previous != Some(index) {
+                    super::live::push(&live)?;
+                    previous = Some(index);
+                }
+                live.getattr("dicts")?
+                    .get_item(-1)?
+                    .call_method1("update", (values,))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn render_mixed(
+        &mut self,
+        py: Python<'_>,
+        render: impl FnOnce(&mut Self) -> super::RenderIntoResult,
+    ) -> super::RenderIntoResult {
+        self.mixed = MixedRender::Pending;
+        let result = render(self);
+        let MixedRender::Active { scope, before } = std::mem::take(&mut self.mixed) else {
+            return result;
+        };
+        self.live_refs = None;
+        let live = self
+            .formatting_context
+            .take()
+            .expect("activated mixed render");
+        let cleanup = scope.bind(py).call_method0("close");
+        result?;
+        cleanup?;
+        let after = live.bind(py).call_method0("flatten")?;
+        for (key, value) in after.cast::<PyDict>().map_err(PyErr::from)? {
+            if let Ok(name) = key.extract::<String>()
+                && before
+                    .bind(py)
+                    .get_item(&key)?
+                    .is_none_or(|old| !old.is(&value))
+                && !BUILTIN_NAMES.contains(&name.as_str())
+            {
+                self.insert(name, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Run natively until a node needs the live Django context. Returns
     /// `None` without calling `render` when Python might still reach the
     /// context, so the caller renders on the live context as usual.
     pub(crate) fn shadowed<T>(
@@ -798,8 +918,11 @@ impl Context {
             loops: self.loops.len(),
         });
         let result = render(self);
-        let shadow = self.shadow.take().expect("shadow set above");
-        self.formatting_context = Some(shadow.live);
+        // A dynamically resolved include or conditional observer may have
+        // already restored it, with the enclosing native layers installed.
+        if let Some(shadow) = self.shadow.take() {
+            self.formatting_context = Some(shadow.live);
+        }
         Ok(Some(result))
     }
 
@@ -900,8 +1023,18 @@ impl Context {
     }
 
     pub fn insert(&mut self, key: String, value: Bound<'_, PyAny>) -> PyResult<()> {
-        if let Some(context) = &self.formatting_context {
-            context.bind(value.py()).set_item(&key, &value)?;
+        // A native run can assign into the live layer it started in.
+        let live = self.formatting_context.as_ref().or_else(|| {
+            self.shadow
+                .as_ref()
+                .filter(|s| s.names == self.names.len())
+                .map(|s| &s.live)
+        });
+        if let Some(context) = live {
+            let py = value.py();
+            let live = context.bind(py);
+            let methods = super::live::Methods::cached(&self.live_methods, live)?;
+            super::live::set(live, methods, &interned_name(py, &key), &value)?;
         }
         self.assigned.insert(key.clone());
         let replace = self
@@ -1483,39 +1616,6 @@ impl Context {
         forloop_str.to_string()
     }
 
-    /// Pin the same child the include will use for the rest of this render.
-    /// Never run a loader or compiler just to decide whether to shadow a loop.
-    pub(crate) fn pin_native_include(
-        &mut self,
-        py: Python<'_>,
-        engine: &Engine,
-        name: String,
-        id: CycleId,
-    ) -> PyResult<bool> {
-        if name.contains('#') {
-            return Ok(false);
-        }
-        match self
-            .include_cache
-            .entry((id, IncludeTemplateKey::String(name)))
-        {
-            Entry::Occupied(entry) => entry.get().can_shadow_include(py),
-            Entry::Vacant(entry) => {
-                let (_, IncludeTemplateKey::String(name)) = entry.key() else {
-                    unreachable!()
-                };
-                let Some(child) = engine.cached_native_template(py, name) else {
-                    return Ok(false);
-                };
-                if !child.can_shadow_include(py)? {
-                    return Ok(false);
-                }
-                entry.insert(Gc::new(child));
-                Ok(true)
-            }
-        }
-    }
-
     pub fn get_or_insert_include(
         &mut self,
         py: Python,
@@ -1542,13 +1642,18 @@ impl Context {
     /// # Panics
     ///
     /// Panics if the `ifchanged` state frames are unbalanced.
+    // Keep render-private state in one place even when the first callback
+    // is reached halfway through a loop. Caller-owned renders share Django's
+    // render_context across fragments and still use its state.
     pub fn has_changed(
         &mut self,
         py: Python<'_>,
         id: CycleId,
         value: Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        if let Some(live) = &self.formatting_context {
+        if let Some(live) = &self.formatting_context
+            && matches!(self.mixed, MixedRender::None)
+        {
             let live = live.bind(py);
             let state = live.call_method1("get", ("forloop",))?;
             let state = if state.is_none() {
@@ -1579,7 +1684,9 @@ impl Context {
     }
 
     pub fn reset_cycle(&mut self, py: Python<'_>, id: CycleId) -> PyResult<()> {
-        if let Some(live) = &self.formatting_context {
+        if let Some(live) = &self.formatting_context
+            && matches!(self.mixed, MixedRender::None)
+        {
             live.bind(py)
                 .getattr("render_context")?
                 .set_item(("rusty_cycle", id.0), 0)?;
@@ -1631,7 +1738,9 @@ impl Context {
         id: CycleId,
         length: usize,
     ) -> PyResult<usize> {
-        if let Some(live) = &self.formatting_context {
+        if let Some(live) = &self.formatting_context
+            && matches!(self.mixed, MixedRender::None)
+        {
             let state = live.bind(py).getattr("render_context")?;
             let key = ("rusty_cycle", id.0);
             let index: usize = state.call_method1("get", (key, 0))?.extract()?;
