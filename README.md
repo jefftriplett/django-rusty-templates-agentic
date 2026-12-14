@@ -318,6 +318,13 @@ with end tags. The compiler can inspect `parser.command_stack`, read the
 selected loader through `parser.origin.loader` and edit pending tokens.
 Python nodes receive the live Django context when they render.
 
+When you pass a dictionary, a mixed template can keep its variables,
+loops and `with` bindings in Rust until a tag needs the Django context.
+A skipped branch can avoid that export entirely. After a callback, Rust
+checks whether Python kept a reference before resuming native scopes.
+Caller-owned Django contexts, inheritance and template signals still use
+live bindings wherever Python can observe them.
+
 A simple truth test on a custom body keeps the native renderer. Inspecting
 or changing its nodes builds a Django `NodeList` once, reusing nested custom
 nodes. Rendering then follows that list so changes to nodes take effect.
