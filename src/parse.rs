@@ -26,6 +26,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use either::Either;
@@ -271,7 +272,7 @@ pub enum Source {
     InteropRegion,
 }
 
-type ParsedBody = (Vec<TokenTree>, At, String);
+type ParsedBody = (Vec<TokenTree>, At, Arc<str>);
 type BodyCallback<'a> = dyn Fn(&Bound<'_, PyAny>, usize, &[String]) -> Option<ParsedBody> + 'a;
 
 // Python may synchronously request a body while compiling a custom tag.
@@ -299,6 +300,7 @@ pub struct Parser<'t, 'py> {
     template: TemplateString<'t>,
     lexer: Lexer<'t>,
     edited_sources: Option<&'t bumpalo::Bump>,
+    shared_source: Option<Arc<str>>,
     engine: Gc<Engine>,
     origin: Option<&'t str>,
     external_tags: HashMap<String, TagContext<'py>>,
@@ -345,6 +347,7 @@ impl<'t, 'py> Parser<'t, 'py> {
             py,
             template,
             edited_sources: None,
+            shared_source: None,
             lexer: Lexer::new(template)
                 .with_modern_raw_blocks(engine.django_series >= (6, 2))
                 .with_multiline_tags(engine.multiline_tags()),
@@ -390,6 +393,7 @@ impl<'t, 'py> Parser<'t, 'py> {
             py,
             template,
             edited_sources: None,
+            shared_source: None,
             lexer: Lexer::new(template)
                 .with_modern_raw_blocks(engine.django_series >= (6, 2))
                 .with_multiline_tags(engine.multiline_tags()),
@@ -490,6 +494,8 @@ impl<'t, 'py> Parser<'t, 'py> {
             .edited_sources
             .ok_or(Unimplemented::FullyCustomTag)?
             .alloc_str(source);
+        // Already compiled bodies keep their previous version and offsets.
+        self.shared_source = None;
         self.template = TemplateString(source);
         self.lexer = Lexer::new(self.template)
             .with_modern_raw_blocks(self.engine.django_series >= (6, 2))
@@ -497,9 +503,18 @@ impl<'t, 'py> Parser<'t, 'py> {
         Ok(())
     }
 
-    /// The template as parsed, which a compiler may have changed.
-    pub fn source(&self) -> &'t str {
-        self.template.0
+    /// Each body indexes the entire source. Copy it only once per revision.
+    fn body_source(&mut self) -> Arc<str> {
+        Arc::clone(
+            self.shared_source
+                .get_or_insert_with(|| Arc::from(self.template.0)),
+        )
+    }
+
+    pub fn finish_source(&mut self) -> Arc<str> {
+        self.shared_source
+            .take()
+            .unwrap_or_else(|| Arc::from(self.template.0))
     }
 
     /// `{% cycle name %}` for a cycle that a custom compiler made
@@ -529,7 +544,7 @@ impl<'t, 'py> Parser<'t, 'py> {
                 return None;
             }
             let (nodes, end) = parser.parse_body(start, until).ok()?;
-            Some((nodes, end, parser.template.0.to_owned()))
+            Some((nodes, end, parser.body_source()))
         };
         BODY_CALLBACK.set(&parse, call)
     }
@@ -1241,6 +1256,23 @@ mod tests {
             },
             _ => panic!(),
         }
+    }
+
+    #[test]
+    fn bodies_share_only_their_own_source_revision() {
+        Python::initialize();
+        Python::attach(|py| {
+            let edits = bumpalo::Bump::new();
+            let mut parser = Parser::new(py, "first".into(), Engine::empty().into(), None);
+            parser.parse_with_edits(&edits).unwrap();
+            let first = parser.body_source();
+            assert!(Arc::ptr_eq(&first, &parser.body_source()));
+            parser.replace_source("second").unwrap();
+            let second = parser.body_source();
+            assert_eq!(&*first, "first");
+            assert_eq!(&*second, "second");
+            assert!(Arc::ptr_eq(&second, &parser.finish_source()));
+        });
     }
 
     #[test]

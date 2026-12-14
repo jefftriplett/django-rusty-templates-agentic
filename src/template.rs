@@ -1591,7 +1591,7 @@ pub mod django_rusty_templates {
             Some((
                 Template {
                     api: Api::Engine,
-                    template: Arc::from(source),
+                    template: source,
                     filename: None,
                     template_name,
                     nodes: Gc::new(nodes),
@@ -1662,7 +1662,7 @@ pub mod django_rusty_templates {
                 parser.compiler_parser.is_some() || !parser.python_nodes.is_empty();
             Ok(Template {
                 api: Api::Engine,
-                template: Arc::from(parser.source()),
+                template: parser.finish_source(),
                 filename,
                 template_name,
                 nodes: Gc::new(nodes),
@@ -2305,7 +2305,7 @@ pub mod django_rusty_templates {
             let has_python_callbacks =
                 parser.compiler_parser.is_some() || !parser.python_nodes.is_empty();
             Ok(Self {
-                template: Arc::from(parser.source()),
+                template: parser.finish_source(),
                 filename,
                 template_name,
                 loader_path: Vec::new(),
