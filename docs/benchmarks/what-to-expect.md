@@ -62,7 +62,7 @@ Django parser takes a different path. See [custom tag compilers](../../README.md
 ## Where Python still does the work
 
 - **Inputs handed to Django.** A few filters hand unusual input to Django, which then runs at Django's speed. For example, `urlize` leaves non-ASCII words to Django's `urlizer`, and on Django 6.0+ also `www.` links while `URLIZE_ASSUME_HTTPS` is off. The README lists these fallbacks under "What is ported".
-- **Python callbacks.** Custom tags and filters run in Python. Simple tags gain least, because each call goes from Rust into Python and back.
+- **Python callbacks.** Custom tags and filters run in Python. Each call goes from Rust into Python and back, so the callback's own work isn't any faster.
 
 ## What to expect in production
 
