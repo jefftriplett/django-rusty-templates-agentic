@@ -725,12 +725,8 @@ impl Render for Tag {
                     .as_ref()
                     .filter(|_| !context.inheritance_blocks.contains_key(name))
                 {
-                    let value = blocks
-                        .bind(py)
-                        .get_item(name)?
-                        .call_method1("render", (context.django_context(py)?,))?;
-                    super::types::append_python_string(&value, false, output)?;
-                    Ok(())
+                    let own = blocks.bind(py).get_item(name)?;
+                    context.render_django_block_into(py, &own, name, output)
                 } else {
                     let owner = context
                         .current_template
@@ -815,13 +811,10 @@ impl Render for Tag {
                     .as_ref()
                     .filter(|_| !context.inheritance_blocks.contains_key(name))
                 {
-                    Cow::Owned(
-                        blocks
-                            .bind(py)
-                            .get_item(name)?
-                            .call_method1("render", (context.django_context(py)?,))?
-                            .extract()?,
-                    )
+                    let own = blocks.bind(py).get_item(name)?;
+                    let mut output = String::new();
+                    context.render_django_block_into(py, &own, name, &mut output)?;
+                    Cow::Owned(output)
                 } else {
                     let owner = context
                         .current_template

@@ -5,6 +5,7 @@ use crate::gc::{Gc, Trace};
 use pyo3::{PyTraverseError, PyVisit};
 use std::sync::Mutex;
 
+use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::MutexExt;
 use pyo3::sync::PyOnceLock;
@@ -17,6 +18,28 @@ use crate::render::RenderResult;
 use crate::template::django_rusty_templates::{PyEngine, Template, TemplateSyntaxError};
 
 static MAKE_BLOCK: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static COMPILED_BODY: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static BLOCK_NODE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static BLOCK_CONTEXT_KEY: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+/// The Rust template behind a `BlockNode` from `make_block`, or `None` when
+/// the block's nodes are Django's or were changed.
+fn compiled_body<'py>(block: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, Template>>> {
+    let py = block.py();
+    let nodes = block.getattr(intern!(py, "nodelist"))?;
+    let Ok(nodes) = nodes.cast::<PyList>() else {
+        return Ok(None);
+    };
+    if nodes.len() != 1 {
+        return Ok(None);
+    }
+    let node = nodes.get_item(0)?;
+    let kind = COMPILED_BODY.import(py, "django_rusty_templates.inheritance", "CompiledBody")?;
+    if !node.get_type().is(kind) {
+        return Ok(None);
+    }
+    Ok(node.getattr(intern!(py, "template"))?.cast_into().ok())
+}
 
 #[derive(Clone, Debug)]
 pub struct BlockEntry {
@@ -159,6 +182,48 @@ impl Context {
                 .push(popped);
         }
         result
+    }
+
+    /// `BlockNode.render` for a block of a template on a live context. The
+    /// block stack is Django's, so Python sees the same `block` and stack,
+    /// but a body compiled by Rust renders here instead of through Python.
+    pub fn render_django_block_into(
+        &mut self,
+        py: Python<'_>,
+        own: &Bound<'_, PyAny>,
+        name: &str,
+        output: &mut String,
+    ) -> crate::render::RenderIntoResult {
+        let live = self.django_context(py)?;
+        let key =
+            BLOCK_CONTEXT_KEY.import(py, "django.template.loader_tags", "BLOCK_CONTEXT_KEY")?;
+        let stacks = live
+            .getattr(intern!(py, "render_context"))?
+            .call_method1(intern!(py, "get"), (key,))?;
+        // Rust's own stack doesn't apply inside a block of Django's.
+        if !stacks.is_none() && self.inheritance_blocks.is_empty() {
+            let inherited = stacks.call_method1(intern!(py, "get_block"), (name,))?;
+            let selected = if inherited.is_none() { own } else { &inherited };
+            if let Some(body) = compiled_body(selected)? {
+                let popped = stacks.call_method1(intern!(py, "pop"), (name,))?;
+                let block = BLOCK_NODE
+                    .import(py, "django.template.loader_tags", "BlockNode")?
+                    .call1((name, selected.getattr(intern!(py, "nodelist"))?))?;
+                block.setattr(intern!(py, "context"), &live)?;
+                let body = body.borrow();
+                render_with_bindings(py, self, false, vec![("block", block)], |context| {
+                    body.render_fragment_into(py, context, output)
+                })?;
+                if !popped.is_none() {
+                    stacks.call_method1(intern!(py, "push"), (name, popped))?;
+                }
+                return Ok(());
+            }
+        }
+        let rendered = own.call_method1(intern!(py, "render"), (live,))?;
+        Ok(super::types::append_python_string(
+            &rendered, false, output,
+        )?)
     }
 
     pub fn render_super(

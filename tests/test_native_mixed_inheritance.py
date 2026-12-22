@@ -3,7 +3,8 @@ from types import ModuleType
 
 import pytest
 from django.template import Context, Engine as DjangoEngine, Library, Node
-from django.template.base import Parser
+from django.template.base import NodeList, Parser, TextNode
+from django.template.loader_tags import BLOCK_CONTEXT_KEY
 
 from django_rusty_templates import Engine
 
@@ -238,3 +239,114 @@ def test_python_block_super_in_native_child_of_custom_tag_base(raw_tags):
         for engine in (DjangoEngine, Engine)
     ]
     assert results == ["<1>child A"] * 2
+
+
+class Inspect(Node):
+    """Reads the block and Django's block stack, as third-party tags do."""
+
+    def render(self, context):
+        block = context["block"]
+        stack = context.render_context[BLOCK_CONTEXT_KEY]
+        return (
+            f"<{type(block).__name__} {block.name} {block.context is context}"
+            f" {stack.get_block(block.name) is not None}>"
+        )
+
+
+class Escape(Node):
+    def render(self, context):
+        context.autoescape = False
+        context["set"] = "<set>"
+        return ""
+
+
+class Drop(Node):
+    """Empties the inherited body, as tags that rewrite blocks do."""
+
+    def render(self, context):
+        for blocks in context.render_context[BLOCK_CONTEXT_KEY].blocks.values():
+            for block in blocks:
+                block.nodelist = NodeList([TextNode("rewritten")])
+        return ""
+
+
+BODIES = [
+    "{% inspect %}{{ block.name }}{{ block.super }}{% inspect %}",
+    "{{ block.super }}{{ block.super }}",
+    "{% block inner %}{% inspect %}i{% endblock %}{{ block.name }}{{ block.super }}",
+    "{% for x in rows %}{% cycle 'a' 'b' %}{{ forloop.counter }}{{ x }}{% endfor %}",
+    "{% for x in rows %}{% block inner %}{{ forloop.counter }}{{ x }}"
+    "{{ forloop.parentloop.counter }}{% endblock %}{% endfor %}",
+    "{% cycle 'a' 'b' as c %}{% cycle c %}{{ block.super }}{% cycle c %}",
+    "{% escape_off %}{{ value }}{{ set }}{{ block.super }}",
+    "{% autoescape off %}{{ value }}{{ block.super }}{% endautoescape %}{{ value }}",
+    "{% with value='w' %}{{ value }}{{ block.super }}{% endwith %}{{ value }}",
+    "{% include 'part.html' %}{{ missing }}",
+    "{% wrap %}{{ block.super }}{% endwrap %}",
+    "{% simple as set %}{{ set }}{{ number }}",
+    "{% drop %}{{ block.super }}",
+]
+
+
+@pytest.mark.parametrize("debug", [False, True])
+@pytest.mark.parametrize("child", BODIES)
+@pytest.mark.parametrize("middle", BODIES)
+def test_block_bodies_beside_custom_tags(raw_tags, middle, child, debug):
+    """Blocks of a chain rendered through Django's block stack."""
+    register = sys.modules[raw_tags["raw"]].register
+    register.tag("inspect", lambda parser, token: Inspect())
+    register.tag("escape_off", lambda parser, token: Escape())
+    register.tag("drop", lambda parser, token: Drop())
+    templates = {
+        "part.html": "{% load raw %}{{ value }}{% marker %}{{ block.name }}",
+        "base.html": "{% load raw %}[{% for i in rows %}{% block a %}A{{ value }}{{ i }}"
+        "{{ forloop.counter }}{% cycle 'x' 'y' %}{% endblock %}{% endfor %}]"
+        "{{ set }}{{ value }}{{ block.name }}",
+        "middle.html": '{% extends "base.html" %}{% load raw %}{% block a %}m'
+        "{% marker %}" + middle + "{% endblock %}",
+        "child.html": '{% extends "middle.html" %}{% load raw %}{% block a %}c'
+        + child
+        + "{% endblock %}",
+    }
+    options = dict(
+        debug=debug,
+        libraries=raw_tags,
+        string_if_invalid="?",
+        loaders=[("django.template.loaders.locmem.Loader", templates)],
+    )
+    results = []
+    for engine in (DjangoEngine, Engine):
+        for name in ("middle.html", "child.html"):
+            context = Context({"value": "<&>", "rows": [1, 2], "number": 1234.5})
+            depth = len(context.dicts)
+            results.append(engine(**options).get_template(name).render(context))
+            assert len(context.dicts) == depth
+    assert results[2:] == results[:2]
+
+
+def test_error_in_an_inherited_block_matches_django(raw_tags):
+    class Fail(Node):
+        def render(self, context):
+            raise ValueError("from the tag")
+
+    sys.modules[raw_tags["raw"]].register.tag("fail", lambda parser, token: Fail())
+    templates = {
+        "base.html": "{% block a %}{% endblock %}",
+        "middle.html": '{% extends "base.html" %}{% load raw %}'
+        "{% block a %}{% marker %}\n{% fail %}{% endblock %}",
+        "child.html": '{% extends "middle.html" %}{% block b %}{% endblock %}',
+    }
+    lines = []
+    for engine in (DjangoEngine, Engine):
+        template = engine(
+            debug=True,
+            libraries=raw_tags,
+            loaders=[("django.template.loaders.locmem.Loader", templates)],
+        ).get_template("child.html")
+        context = Context({"value": 1})
+        with pytest.raises(ValueError, match="from the tag") as error:
+            template.render(context)
+        debug = error.value.template_debug
+        lines.append((debug["line"], debug["during"]))
+        assert len(context.dicts) == 2
+    assert lines[0] == lines[1] == (2, "{% fail %}")

@@ -2831,6 +2831,17 @@ pub mod django_rusty_templates {
                 .map_err(|error| self.render_error(error))
         }
 
+        /// `_render_fragment` on a context that is already rendering.
+        pub(crate) fn render_fragment_into(
+            &self,
+            py: Python<'_>,
+            context: &mut Context,
+            output: &mut String,
+        ) -> crate::render::RenderIntoResult {
+            self.render_body_into(py, &self.nodes, context, output)
+                .map_err(|error| self.render_error(error).into())
+        }
+
         pub(crate) fn render_error(&self, error: PyRenderError) -> PyErr {
             let error = match error.try_into_render_error() {
                 Ok(error) => error,

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+`scripts/benchmark_process_memory.py` checks locally for memory growth, including memory allocated in Rust. ([#519](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/519))
+
 A template's `{% block %}` overrides are no longer lost when a parent template contains a custom tag, and `{{ block.super }}` stays correct after a nested block. ([#518](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/518))
 
 `Engine.context_processors` now lists the same processors as Django, without the built-in CSRF one. ([#517](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/517))
