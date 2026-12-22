@@ -59,7 +59,7 @@ jobs:
         run: |
           uv sync --python 3.13
           uv run maturin develop
-          uv run -m django compilemessages
+          uv run --directory tests -m django compilemessages
       - name: Run comparable Django template tests (PR)
         id: branch
         continue-on-error: true
@@ -85,7 +85,7 @@ jobs:
         run: |
           uv sync --python 3.13
           uv run maturin develop
-          uv run -m django compilemessages
+          uv run --directory tests -m django compilemessages
       - name: Run unchanged Django tests (base, identical reference)
         id: base
         continue-on-error: true
