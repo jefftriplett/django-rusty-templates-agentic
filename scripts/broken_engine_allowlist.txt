@@ -18,6 +18,8 @@ raise tests/test_engine.py::test_import_libraries_*  # library import errors rai
 raise tests/test_engine.py::test_invalid_loader_configurations[[]*[]]  # loader errors raise while building the engine
 raise tests/test_engine.py::test_invalid_loader_name_keeps_cause  # loader errors raise while building the engine
 raise tests/test_engine.py::test_valid_file_charset  # checks the backend builds
+raise tests/test_engine.py::test_app_dirs_with_loaders[[]*[]]  # raises while building the engine
+raise tests/test_engine.py::test_engine_attributes_match_django  # engine attributes
 raise tests/test_context_processors.py::test_missing_context_processor[[]RustyTemplates[]]  # raises while building the backend
 raise tests/test_multiline_tags.py::test_default_engine_allows_multiline_tags  # engine attribute
 raise tests/test_multiline_tags.py::test_allow_multiline_tags_rejected_before_django_6_2  # engine constructor error

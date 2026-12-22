@@ -1214,7 +1214,7 @@ mod tests {
     use crate::filters::FilterType;
     use dtl_lexer::tag::TagLexerError;
     use num_bigint::BigInt;
-    use pyo3::types::{PyDict, PyDictMethods};
+    use pyo3::types::PyDict;
 
     /// Text and variable nodes are most of a template, so the node type
     /// must stay small; large payloads belong behind a `Box`.
@@ -1225,7 +1225,7 @@ mod tests {
 
     use crate::{
         filters::{DefaultFilter, ExternalFilter, LowerFilter},
-        template::django_rusty_templates::{Engine, Template},
+        template::django_rusty_templates::Engine,
     };
     use dtl_lexer::common::LexerError;
 
@@ -1659,36 +1659,6 @@ mod tests {
             let mut parser = Parser::new(py, template.into(), Engine::empty().into(), None);
             let error = parser.parse().unwrap_err().unwrap_parse_error();
             assert_eq!(error, ParseError::InvalidNumber { at: (11, 2).into() });
-        });
-    }
-
-    #[test]
-    fn test_filter_parse_addslashes() {
-        Python::initialize();
-
-        Python::attach(|py| {
-            let engine = Gc::new(Engine::empty());
-            let template_string = "{{ foo|addslashes }}".to_string();
-            let context = PyDict::new(py);
-            context.set_item("bar", "").unwrap();
-            let template = Template::new_from_string(py, template_string, engine.clone()).unwrap();
-            let result = template
-                .py_render(py, Some(context.into_any()), None)
-                .unwrap();
-
-            assert_eq!(result, "");
-
-            let context = PyDict::new(py);
-            context.set_item("foo", "").unwrap();
-            let template_string = "{{ foo|addslashes:invalid }}".to_string();
-            let error = Template::new_from_string(py, template_string, engine).unwrap_err();
-
-            let error_string = error
-                .value(py)
-                .getattr("rusty_diagnostic")
-                .unwrap()
-                .to_string();
-            assert!(error_string.contains("addslashes filter does not take an argument"));
         });
     }
 

@@ -509,3 +509,28 @@ def test_engine_honors_find_template_override():
             engine.get_template("override.html").render({"name": "Alice"})
             == "Hello Alice"
         )
+
+
+@pytest.mark.parametrize("engine_class", [Engine, RustyEngine])
+def test_app_dirs_with_loaders(engine_class):
+    with pytest.raises(ImproperlyConfigured) as exc_info:
+        engine_class(app_dirs=True, loaders=[])
+    assert str(exc_info.value) == "app_dirs must not be set when loaders is defined."
+
+
+def test_engine_attributes_match_django():
+    options = {
+        "dirs": ["tests/templates", "other/templates"],
+        "app_dirs": True,
+        "context_processors": ["django.template.context_processors.debug"],
+        "debug": True,
+        "string_if_invalid": "INVALID",
+        "file_charset": "utf-8",
+        "libraries": {"custom_filters": "tests.templatetags.custom_filters"},
+        "autoescape": False,
+    }
+    rusty = RustyEngine(**options)
+    django = Engine(**options)
+    for name in options:
+        assert getattr(rusty, name) == getattr(django, name), name
+    assert rusty.builtins == django.builtins
