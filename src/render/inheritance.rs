@@ -10,6 +10,7 @@ use pyo3::sync::MutexExt;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList, PyString};
 
+use super::tags::render_with_bindings;
 use super::types::Context;
 use crate::parse::TokenTree;
 use crate::render::RenderResult;
@@ -134,22 +135,21 @@ impl Context {
         };
         let result = match Bound::new(py, marker) {
             // Django's `with context.push(): context["block"] = block`.
-            Ok(marker) => {
-                let result = self
-                    .push_bindings(py, [("block", marker.into_any())])
-                    .map_err(Into::into)
-                    .and_then(|()| {
-                        selected.owner.render_body_with_owner_into(
-                            py,
-                            &selected.nodes,
-                            self,
-                            output,
-                            Some(&selected.owner),
-                        )
-                    });
-                self.pop_variables();
-                result
-            }
+            Ok(marker) => render_with_bindings(
+                py,
+                self,
+                false,
+                vec![("block", marker.into_any())],
+                |context| {
+                    selected.owner.render_body_with_owner_into(
+                        py,
+                        &selected.nodes,
+                        context,
+                        output,
+                        Some(&selected.owner),
+                    )
+                },
+            ),
             Err(error) => Err(error.into()),
         };
         if let Some(popped) = popped {
@@ -179,6 +179,34 @@ impl Context {
             return Ok(String::new());
         }
         Ok(self.render_block(py, marker.entry.clone())?.into_owned())
+    }
+
+    /// The native override stacks as Django `BlockNode`s, in the order that
+    /// `BlockContext` keeps them.
+    fn export_blocks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let blocks = PyDict::new(py);
+        for (name, entries) in &self.inheritance_blocks {
+            let stack = PyList::empty(py);
+            for entry in entries {
+                let body = entry.owner.block_template(entry.nodes.clone());
+                stack.append(
+                    MAKE_BLOCK
+                        .import(py, "django_rusty_templates.inheritance", "make_block")?
+                        .call1((name, Py::new(py, body)?))?,
+                )?;
+            }
+            blocks.set_item(name, stack)?;
+        }
+        Ok(blocks)
+    }
+
+    fn export_history<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        PyList::new(
+            py,
+            self.inheritance_history
+                .iter()
+                .map(|origin| origin.bind(py)),
+        )
     }
 
     /// # Panics
@@ -219,6 +247,13 @@ impl Context {
             return Err(TemplateSyntaxError::new_err(message).into());
         }
         if let Some(context) = &self.formatting_context {
+            // Native children put their overrides in the native stack, which
+            // Django's block context doesn't hold.
+            let inherited = if self.inheritance_blocks.is_empty() {
+                None
+            } else {
+                Some((self.export_blocks(py)?, self.export_history(py)?))
+            };
             let output = py
                 .import("django_rusty_templates.inheritance")?
                 .getattr("render_native_parent")?
@@ -227,6 +262,7 @@ impl Context {
                     current.compiled_blocks(py)?,
                     current.origin(),
                     context.bind(py),
+                    inherited,
                 ))?
                 .extract()?;
             return Ok(std::borrow::Cow::Owned(output));
@@ -267,10 +303,7 @@ impl Context {
                         .map(|output| std::borrow::Cow::Owned(output.into_owned()));
                 }
             }
-            let skip = PyList::empty(py);
-            for origin in &self.inheritance_history {
-                skip.append(origin.bind(py))?;
-            }
+            let skip = self.export_history(py)?;
             let loaded = py
                 .import("django_rusty_templates.interop")?
                 .getattr("find_template")?
@@ -299,23 +332,8 @@ impl Context {
         }
         // An unsupported parent requires Django's renderer. Export the native
         // override stack only at that boundary, never on the native path.
-        let blocks = PyDict::new(py);
-        for (name, entries) in &self.inheritance_blocks {
-            let stack = PyList::empty(py);
-            for entry in entries {
-                let body = entry.owner.block_template(entry.nodes.clone());
-                stack.append(
-                    MAKE_BLOCK
-                        .import(py, "django_rusty_templates.inheritance", "make_block")?
-                        .call1((name, Py::new(py, body)?))?,
-                )?;
-            }
-            blocks.set_item(name, stack)?;
-        }
-        let history = PyList::empty(py);
-        for origin in &self.inheritance_history {
-            history.append(origin.bind(py))?;
-        }
+        let blocks = self.export_blocks(py)?;
+        let history = self.export_history(py)?;
         let root = self.root_template.as_ref().unwrap_or(&current);
         let output = py
             .import("django_rusty_templates.inheritance")?

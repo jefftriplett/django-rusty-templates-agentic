@@ -1565,7 +1565,7 @@ impl Include {
 
 /// Resolve all assignments before entering this scope. An unobservable
 /// Django context can keep both the bindings and body assignments in Rust.
-fn render_with_bindings<'py, T>(
+pub(super) fn render_with_bindings<'py, T>(
     py: Python<'py>,
     context: &mut Context,
     callback_free: bool,
