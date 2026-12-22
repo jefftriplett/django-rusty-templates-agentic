@@ -36,7 +36,7 @@ $ pip install --group dev
 Note: The `[dev]` dependency group is defined in `pyproject.toml` and includes all necessary development dependencies.
 
 ### Final step
-**Compile translations**: run `django-admin compilemessages` in `tests/` directory
+**Compile translations**: run `django-admin compilemessages` in `tests/` directory. Don't run it from the repository root: it would also recompile the cached Django checkouts in `scripts/.django-*`, and the conformance runner rejects modified checkouts
 
 Running `just bootstrap` does it for you.
 

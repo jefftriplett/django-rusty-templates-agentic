@@ -136,7 +136,7 @@ class Worktree:
         worktree = cls(path)
         subprocess.run(
             ["uv", "run", "-m", "django", "compilemessages"],
-            cwd=path,
+            cwd=path / "tests",
             env=worktree.env,
             check=True,
             capture_output=True,
