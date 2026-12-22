@@ -5,6 +5,7 @@
 # raise: never reaches the Rusty engine through Engine, PortableEngine or the backend.
 raise tests/test_autoreload.py::test_empty_template_directory_is_not_watched  # autoreload directory scan
 raise tests/test_benchmark_pairs.py::*  # tests scripts/benchmark_pairs.py
+raise tests/test_benchmark_process_memory.py::*  # tests the memory script's arithmetic and exit status
 raise tests/test_output_benchmark_isolation.py::*  # tests the benchmark harness
 raise tests/test_django_result_comparison.py::*  # tests scripts/compare_django_results.py
 raise tests/test_django_suite_runner.py::test_conformance_summary_*  # tests the conformance runner
