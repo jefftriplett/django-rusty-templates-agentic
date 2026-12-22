@@ -526,3 +526,20 @@ def test_callback_can_delete_an_assignment_made_before_export():
     data = values()
     assert template.render(data) == expected == "gone[opaque]"
     assert "saved" not in data
+
+
+def test_loop_inside_a_live_with_runs_on_native_scopes():
+    """`with` adds a layer that refers back to the context. That reference
+    must not count as Python code holding the context."""
+    source = (
+        LOAD + "{% with a=1 %}{% opaque %}{% for row in rows %}{{ row.n }}{{ a }}"
+        "{% endfor %}{% endwith %}"
+    )
+    template = Engine(libraries=LIBRARIES).from_string(source)
+    expected = (
+        DjangoEngine(libraries=LIBRARIES).from_string(source).render(Context(values()))
+    )
+    output, calls = python_calls(lambda: template.render(values()), {"push"})
+    assert output == expected
+    # One for the render and one for `with`; none for the loop.
+    assert len(calls) == 2

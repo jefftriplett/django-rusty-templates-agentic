@@ -314,3 +314,85 @@ def test_cached_date_timezone_cycle_is_collected(engine_class, monkeypatch, sett
     references = [render_once() for _ in range(10)]
     gc.collect()
     assert all(source() is None and marker() is None for source, marker in references)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "{{ v|keep }}",
+        "{{ v|upper|keep|lower }}",
+        "{{ v|default:other|keep }}",
+        "{% if v|keep %}x{% endif %}",
+        "{% if not v|keep %}x{% endif %}",
+        "{% if other and v|keep %}x{% endif %}",
+        "{% if v|keep == other or other %}x{% endif %}",
+        "{% cycle v|keep 'b' %}",
+        "{% cycle 'a' v|keep as c %}",
+        "{% cycle 'a' v|keep as c silent %}",
+        "{% include name|keep %}",
+        "{% include 'value.html' with value=v|keep %}",
+        "{% with a=v|keep %}{{ a }}{% endwith %}",
+        "{% for x in v|keep %}{{ x }}{% endfor %}",
+        "{% firstof v|keep 'b' %}",
+        "{% filter keep %}x{% endfilter %}",
+        "{% widthratio n|keep 2 3 %}",
+        "{% regroup rows|keep by k as g %}",
+        "{% ifchanged v|keep %}x{% endifchanged %}",
+        "{% autoescape off %}{{ v|keep }}{% endautoescape %}",
+        "{% double v|keep %}",
+        "{% load i18n %}{% translate v|keep %}",
+        "{% load i18n %}{% translate 'a' context v|keep %}",
+        "{% load i18n %}{% blocktranslate with a=v|keep %}{{ a }}{% endblocktranslate %}",
+        "{% load i18n %}{% blocktranslate count n=n|keep %}a{% plural %}b"
+        "{% endblocktranslate %}",
+        "{% load i18n %}{% language 'en' %}{{ v|keep }}{% endlanguage %}",
+        "{% load static %}{% static v|keep %}",
+        "{% load cache %}{% cache n|keep x %}y{% endcache %}",
+        "{% load cache %}{% cache 1 x v|keep %}y{% endcache %}",
+    ],
+)
+def test_filter_that_references_its_template_is_collected(engine_class, source):
+    """Each place that can hold a filter has to show it to the garbage
+    collector, or a filter that leads back to the template leaks both."""
+    name = "rusty_gc_filter_tags"
+
+    def render_once():
+        marker = Marker()
+        reference = weakref.ref(marker)
+        cycle = [marker]
+        module = ModuleType(name)
+        module.register = Library()
+
+        @module.register.filter
+        def keep(value):
+            assert cycle
+            return value
+
+        sys.modules[name] = module
+        try:
+            backend, engine_reference = make_backend(
+                engine_class,
+                "{% load custom gc %}" + source,
+                libraries={
+                    "custom": "tests.templatetags.custom_tags",
+                    "gc": name,
+                },
+            )
+            template = backend.get_template("page.html")
+        finally:
+            del sys.modules[name]
+        cycle.append(template)
+        template.render(
+            {
+                "v": "a",
+                "n": 2,
+                "other": "b",
+                "name": "value.html",
+                "rows": [{"k": 1}],
+            }
+        )
+        return reference, engine_reference
+
+    references = [reference for _ in range(3) for reference in render_once()]
+    gc.collect()
+    assert all(reference() is None for reference in references)

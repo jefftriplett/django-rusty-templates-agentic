@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+A template's `{% block %}` overrides are no longer lost when a parent template contains a custom tag, and `{{ block.super }}` stays correct after a nested block. ([#518](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/518))
+
+`Engine.context_processors` now lists the same processors as Django, without the built-in CSRF one. ([#517](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/517))
+
 Mixed templates rendered from a dictionary now defer Django context creation until needed and can keep loops, includes and assignments in Rust around Python callbacks. ([#514](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/514))
 
 Custom tag bodies now honor node edits, avoid duplicate compiler calls, share template source storage and preserve escaping in Wagtail fragments. ([#510](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/510))

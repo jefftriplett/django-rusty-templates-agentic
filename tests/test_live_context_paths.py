@@ -251,3 +251,85 @@ def test_flags_set_by_a_tag_match_django(use_l10n, use_tz, separator):
         USE_THOUSAND_SEPARATOR=separator, USE_TZ=True, TIME_ZONE="America/Chicago"
     ):
         check(source, aware_values)
+
+
+class RaisingContext(Context):
+    """A missing name raises something else than Django's `KeyError`."""
+
+    def __getitem__(self, key):
+        try:
+            return super().__getitem__(key)
+        except KeyError:
+            if key == "broken":
+                raise RuntimeError("broken lookup") from None
+            raise
+
+
+@pytest.mark.parametrize("name", ["missing", "missing.attr", "missing|default:'d'"])
+def test_missing_name_in_overridden_lookup_matches_django(name):
+    source = "{% load live %}{% show text %}[{{ " + name + " }}]"
+    check(source, values, RaisingContext, string_if_invalid="?")
+
+
+@pytest.mark.parametrize("engine", [DjangoEngine, Engine])
+def test_error_in_overridden_lookup_is_raised(engine):
+    source = "{% load live %}{% show text %}{{ broken }}"
+    template = engine(libraries=LIBRARIES).from_string(source)
+    with pytest.raises(RuntimeError, match="broken lookup"):
+        template.render(RaisingContext(values()))
+
+
+def test_context_class_changed_by_a_tag_matches_django():
+    """The methods Rust remembers belong to one context class."""
+
+    class ChangeClass(Node):
+        def render(self, context):
+            context.__class__ = OverridingContext
+            return ""
+
+    sys.modules[MODULE].register.tag(
+        "change_class", lambda parser, token: ChangeClass()
+    )
+    source = (
+        "{% load live %}{{ text }}{% set x one %}{{ x }}|{% change_class %}"
+        "{{ text }}{% set x two %}{{ x }}{% for row in rows %}{{ row.n }}{% endfor %}"
+        "{% show x text %}"
+    )
+    changed = check(source, values)
+    assert changed != check(source.replace("{% change_class %}", ""), values)
+
+
+@pytest.mark.parametrize("scope", ["with", "for"])
+@pytest.mark.parametrize("part", ["dicts", "layer", "weak context", "weak layer"])
+def test_loop_is_visible_through_kept_parts_of_the_context(scope, part):
+    """Python can reach a context through its `dicts` list, one of its layers
+    or a weak reference, not only by keeping the context itself."""
+    import weakref
+
+    kept = []
+
+    class Keep(Node):
+        def render(self, context):
+            layer = context.dicts[-1]
+            kept.append(
+                {
+                    "dicts": lambda dicts=context.dicts: dicts,
+                    "layer": lambda layer=layer: layer.context.dicts,
+                    "weak context": lambda ref=weakref.ref(context): ref().dicts,
+                    "weak layer": lambda ref=weakref.ref(layer): ref().context.dicts,
+                }[part]
+            )
+            return ""
+
+    def peek():
+        return [layer["row"]["n"] for layer in kept[-1]() if "row" in layer]
+
+    sys.modules[MODULE].register.tag("keep", lambda parser, token: Keep())
+    body = "{% for row in rows %}{{ peek }}{{ row.n }}{% endfor %}"
+    if scope == "with":
+        body = "{% for r in rows %}{% with row=r %}{{ peek }}{% endwith %}{% endfor %}"
+    # `with` around it all makes the kept layer one that `push()` added.
+    source = "{% load live %}{% with a=1 %}{% keep %}" + body + "{% endwith %}"
+    output = check(source, lambda: {**values(), "peek": peek})
+    assert "[1]" in output
+    assert "[1234]" in output
