@@ -37,17 +37,23 @@ def make_block(name, template):
     return BlockNode(name, NodeList([CompiledBody(template)]))
 
 
+def import_native_stack(context, blocks, history):
+    """Give Django's inheritance state the overrides collected in Rust."""
+    if history:
+        context.render_context[ExtendsNode.context_key] = history
+    block_context = BlockContext()
+    block_context.blocks.update(blocks)
+    context.render_context[BLOCK_CONTEXT_KEY] = block_context
+    return block_context
+
+
 def render_fallback_parent(parent, blocks, context, root, history):
     """Bridge a native override stack only when the parent needs Python."""
     if isinstance(parent, NativeTemplate):
         parent = parent._django_template
     binding = context.bind_template(root) if context.template is None else nullcontext()
     with binding, context.render_context.push_state(root):
-        context.render_context["extends_context"] = list(history)
-        block_context = BlockContext()
-        for name, stack in blocks.items():
-            block_context.blocks[name] = list(stack)
-        context.render_context[BLOCK_CONTEXT_KEY] = block_context
+        block_context = import_native_stack(context, blocks, history)
         for node in parent.nodelist:
             if not isinstance(node, TextNode):
                 if not isinstance(node, ExtendsNode):
@@ -103,8 +109,14 @@ class NativeExtendsNode(ExtendsNode):
             return parent._render(context)
 
 
-def render_native_parent(parent, blocks, origin, context):
-    """Resolve a native extends node against an existing Python block context."""
+def render_native_parent(parent, blocks, origin, context, inherited=None):
+    """Resolve a native extends node against an existing Python block context.
+
+    `inherited` is the native override stack and history of the templates that
+    extend this one, when they rendered before Python needed the context.
+    """
+    if inherited is not None:
+        import_native_stack(context, *inherited)
     expression = SimpleNamespace(
         resolve=lambda context: parent, filters=[], var=None, token=""
     )
