@@ -83,7 +83,7 @@ Things that affect what you will see:
 - **Check which templates are native.** `engine.explain_template(source)` reports `native`, `hybrid` or `unsupported` and the first blocker; see [Inspecting templates](../../README.md#inspecting-templates). Measure compilation and rendering separately for hybrid templates.
 - **Hot custom tags and filters stay in Python.** If profiling shows one custom filter or tag dominating, moving its work into the view, or using a built-in, gains more than the engine can.
 - **Database queries triggered from templates** take the same time with either engine, for example a lazy queryset first evaluated in `{% for %}`.
-- **Memory.** In `benchmark_realistic_page.py`, after the first window, Rusty's traced Python memory grew 1.5–4 KB per window, about the same with 200 or 1,000 renders per window. So it isn't growing with each render. Django's grew under 1 KB. A discarded Rusty engine retains less Python memory than Django's (about 1,000 vs 1,400 bytes). `tracemalloc` doesn't see Rust's own allocations, so watch process memory in long-running workers too.
+- **Memory.** In `benchmark_realistic_page.py`, after the first window, Rusty's traced Python memory grew 1.5–4 KB per window, about the same with 200 or 1,000 renders per window. So it isn't growing with each render. Django's grew under 1 KB. A discarded Rusty engine retains less Python memory than Django's (about 1,000 vs 1,400 bytes). `tracemalloc` doesn't see Rust's own allocations, so `benchmark_process_memory.py` measures the whole process: memory levelled off in all ten scenarios, and a compiled 1.8 KB template kept about 18 KB in Rusty and 73 KB in Django.
 
 ## Measuring your own project
 

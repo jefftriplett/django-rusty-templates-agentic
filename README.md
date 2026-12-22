@@ -238,6 +238,13 @@ then uses `tracemalloc` to report memory growth across repeated renders and
 the memory retained by discarded engines, for Django and Rusty. The run fails
 if discarded engines leave GC-tracked objects behind.
 
+`uv run --with psutil python scripts/benchmark_process_memory.py` measures the
+whole process, including memory allocated by Rust, which `tracemalloc` can't
+see. It repeats renders, compiles, errors, threads and discarded engines, and
+fails if Rusty's memory grows in every window after the warm-up. It also
+reports the memory each compiled template keeps. Run it locally on a release
+build when you change caches, ownership or garbage collection.
+
 ### Inspecting templates
 
 `engine.explain_template(source, template_name=None)` reports `mode` (`native`, `hybrid`, or
