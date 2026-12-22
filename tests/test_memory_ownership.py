@@ -8,6 +8,7 @@ import weakref
 
 import pytest
 from django.template import Context, Library, Node
+from django.template.backends.django import DjangoTemplates
 from django.utils import timezone
 
 
@@ -356,7 +357,7 @@ def test_filter_that_references_its_template_is_collected(engine_class, source):
     collector, or a filter that leads back to the template leaks both."""
     name = "rusty_gc_filter_tags"
 
-    def render_once():
+    def render_once(engine_class):
         marker = Marker()
         reference = weakref.ref(marker)
         cycle = [marker]
@@ -372,7 +373,7 @@ def test_filter_that_references_its_template_is_collected(engine_class, source):
         try:
             backend, engine_reference = make_backend(
                 engine_class,
-                "{% load custom gc %}" + source,
+                "{% load custom gc %}[" + source + "]",
                 libraries={
                     "custom": "tests.templatetags.custom_tags",
                     "gc": name,
@@ -382,17 +383,20 @@ def test_filter_that_references_its_template_is_collected(engine_class, source):
         finally:
             del sys.modules[name]
         cycle.append(template)
-        template.render(
-            {
-                "v": "a",
-                "n": 2,
-                "other": "b",
-                "name": "value.html",
-                "rows": [{"k": 1}],
-            }
-        )
-        return reference, engine_reference
+        values = {
+            "v": "a",
+            "n": 2,
+            "other": "b",
+            "name": "value.html",
+            "rows": [{"k": 1}],
+        }
+        return template.render(values), reference, engine_reference
 
-    references = [reference for _ in range(3) for reference in render_once()]
+    expected = render_once(DjangoTemplates)[0]
+    references = []
+    for _ in range(3):
+        output, *made = render_once(engine_class)
+        assert output == expected
+        references += made
     gc.collect()
     assert all(reference() is None for reference in references)
