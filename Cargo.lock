@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "django-rusty-templates"
-version = "2026.12.2"
+version = "2026.12.3"
 dependencies = [
  "bumpalo",
  "dtl-core",
