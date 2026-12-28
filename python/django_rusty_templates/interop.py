@@ -705,7 +705,7 @@ def find_template(engine, name, skip=None, native=False, loaders=None):
         try:
             key = loader.cache_key(name, skip) if loader.is_cached else None
             if key is not None:
-                cached = loader.get_template_cache.get(key)
+                cached = loader._template_cache().get(key)
                 if isinstance(cached, type) and issubclass(
                     cached, TemplateDoesNotExist
                 ):
@@ -735,7 +735,7 @@ def find_template(engine, name, skip=None, native=False, loaders=None):
                 )
                 if key is not None:
                     loader._cache_template(key, template)
-                    cached = loader.get_template_cache[key]
+                    cached = loader._template_cache()[key]
                     template = (
                         cached
                         if native or cached._is_native
