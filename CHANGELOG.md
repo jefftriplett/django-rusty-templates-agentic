@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+Forms can render with Rusty by setting `FORM_RENDERER = "django_rusty_templates.forms.RustyRenderer"`, about three times as fast as Django's default renderer for an 8-field form. ([#528](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/528))
+
+The first load of a template from an app is faster, by about 2.5 times in a project with 50 or more apps. ([#527](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/527))
+
+On Django 6.0 and later, `runserver` no longer slows down every cached template lookup, which drops from 1.9 µs to 0.4 µs there. ([#529](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/529))
+
+Form fields' attributes, such as `{{ field.label }}`, are looked up without raising an error first, so forms rendered by Rusty are about 8% faster. ([#530](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/530))
+
+New tests check that equal values of different types, such as `1`, `1.0` and `True`, never share a cached result. ([#531](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/531))
+
 Inherited blocks render about 25% faster when a template in the chain has a compiled custom tag. ([#520](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/520))
 
 `scripts/benchmark_process_memory.py` checks locally for memory growth, including memory allocated in Rust. ([#519](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/519))
