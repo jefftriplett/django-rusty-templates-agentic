@@ -22,6 +22,7 @@ use crate::types::Text;
 use crate::types::TranslatedText;
 use dtl_lexer::types::Variable;
 
+static BOUND_FIELD: PyOnceLock<BoundFieldClass> = PyOnceLock::new();
 static BASE_CONTEXT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static DIR: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static OBJECT_DIR: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -163,6 +164,65 @@ fn is_subscriptable(variable: &Bound<'_, PyAny>) -> bool {
     sequence != 0
 }
 
+/// Django's `BoundField` and the `__getitem__` it defines.
+struct BoundFieldClass {
+    class: Py<PyAny>,
+    getitem: Option<Py<PyAny>>,
+}
+
+impl BoundFieldClass {
+    /// `None` until `django.forms` is imported, which this doesn't do: a
+    /// project without forms has no `BoundField` to recognise.
+    fn get(py: Python<'_>) -> PyResult<Option<&'static Self>> {
+        if let Some(found) = BOUND_FIELD.get(py) {
+            return Ok(Some(found));
+        }
+        let modules = PyModule::import(py, "sys")?.getattr(intern!(py, "modules"))?;
+        let Some(module) = modules
+            .cast::<PyDict>()?
+            .get_item(intern!(py, "django.forms.boundfield"))?
+        else {
+            return Ok(None);
+        };
+        // Another thread may still be importing it.
+        let Some(class) = module.getattr_opt(intern!(py, "BoundField"))? else {
+            return Ok(None);
+        };
+        // If a project has already replaced the method, names may work.
+        let getitem = class.getattr(intern!(py, "__getitem__"))?;
+        let is_djangos = getitem
+            .getattr_opt(intern!(py, "__globals__"))?
+            .is_some_and(|globals| {
+                module
+                    .getattr(intern!(py, "__dict__"))
+                    .is_ok_and(|own| own.is(&globals))
+            });
+        Ok(Some(BOUND_FIELD.get_or_init(py, || Self {
+            class: class.unbind(),
+            getitem: is_djangos.then(|| getitem.unbind()),
+        })))
+    }
+}
+
+/// Whether `variable["name"]` always raises `TypeError` although its type has
+/// `__getitem__`. `BoundField` takes only the index of a subwidget, and form
+/// templates look up so many of its attributes that raising and catching each
+/// error is a noticeable part of rendering a form.
+fn rejects_names(variable: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let py = variable.py();
+    let class = variable.get_type();
+    let Some(bound_field) = BoundFieldClass::get(py)? else {
+        return Ok(false);
+    };
+    if !class.is(&bound_field.class) {
+        return Ok(false);
+    }
+    let Some(getitem) = &bound_field.getitem else {
+        return Ok(false);
+    };
+    Ok(class.getattr(intern!(py, "__getitem__"))?.is(getitem))
+}
+
 /// `name in dir(variable)`, which Django checks to re-raise an
 /// `AttributeError` from an attribute that exists, such as a property.
 ///
@@ -246,7 +306,7 @@ fn lookup_part<'py>(
         if let Some(value) = dict.get_item(name)? {
             return Ok(Some(value));
         }
-    } else if is_subscriptable(&variable) {
+    } else if is_subscriptable(&variable) && !rejects_names(&variable)? {
         match variable.get_item(name) {
             Ok(value) => return Ok(Some(value)),
             Err(error)
