@@ -239,4 +239,17 @@ where
             None => Cow::Borrowed(""),
         })
     }
+
+    fn render_into(
+        &self,
+        py: Python<'_>,
+        template: TemplateString<'_>,
+        context: &mut Context,
+        output: &mut Output,
+    ) -> RenderIntoResult {
+        match self {
+            Some(inner) => inner.render_into(py, template, context, output),
+            None => Ok(()),
+        }
+    }
 }

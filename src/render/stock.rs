@@ -7,6 +7,7 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList, PyModule, PyString};
 
+use super::output::Output;
 use super::types::{Content, Context};
 use super::{Render, RenderResult, Resolve, ResolveFailures};
 use crate::parse::{StockNode, TagElement};
@@ -35,44 +36,43 @@ fn value<'py>(
 
 impl Render for StockNode {
     #[expect(clippy::too_many_lines, reason = "one match arm per stock node")]
-    fn render<'t>(
+    fn render_into(
         &self,
         py: Python<'_>,
-        template: TemplateString<'t>,
+        template: TemplateString<'_>,
         context: &mut Context,
-    ) -> RenderResult<'t> {
+        output: &mut Output,
+    ) -> super::RenderIntoResult {
         let service = services(py)?;
-        Ok(match self {
+        match self {
             Self::Node(name, node) => {
                 let py_context = super::tags::build_pycontext(py, context)?;
                 crate::fallbacks::record("tag", name);
-                let output = node
+                let rendered = node
                     .0
                     .bind(py)
                     .call_method1("render", (py_context.clone(),));
                 super::tags::retrieve_context(py, py_context, context);
-                Cow::Owned(output?.extract()?)
+                output.push_python(&rendered?, false)?;
             }
             Self::Static { path, target } => {
                 let path = value(path, py, template, context)?;
                 crate::fallbacks::record("service", "static_url");
-                let output = service
+                let url = service
                     .getattr("static_url")?
                     .call1((path, context.autoescape))?;
                 if let Some(target) = target {
-                    context.insert(target.clone(), output)?;
-                    Cow::Borrowed("")
+                    context.insert(target.clone(), url)?;
                 } else {
-                    Cow::Owned(output.extract()?)
+                    output.push_python(&url, false)?;
                 }
             }
             Self::Prefix { setting, target } => {
-                let output = service.getattr("prefix")?.call1((setting,))?;
+                let url = service.getattr("prefix")?.call1((setting,))?;
                 if let Some(target) = target {
-                    context.insert(target.clone(), output)?;
-                    Cow::Borrowed("")
+                    context.insert(target.clone(), url)?;
                 } else {
-                    Cow::Owned(output.extract()?)
+                    output.push_python(&url, false)?;
                 }
             }
             Self::Assign {
@@ -86,13 +86,12 @@ impl Render for StockNode {
                     .transpose()?;
                 // The active language is read natively, as the language
                 // caches read it; the rest is Django's to compute.
-                let output = if *kind == "language" {
+                let assigned = if *kind == "language" {
                     crate::language_cache::get_language(py)?
                 } else {
                     service.getattr("assigned_value")?.call1((kind, input))?
                 };
-                context.insert(target.clone(), output)?;
-                Cow::Borrowed("")
+                context.insert(target.clone(), assigned)?;
             }
             Self::Flag {
                 kind,
@@ -113,7 +112,7 @@ impl Render for StockNode {
                 if let Some(live) = &live {
                     live.setattr(attribute, enabled)?;
                 }
-                let output = nodes.render(py, template, context);
+                let result = nodes.render_into(py, template, context, output);
                 if localize {
                     context.use_l10n = previous;
                 } else {
@@ -122,7 +121,7 @@ impl Render for StockNode {
                 if let Some(live) = live {
                     live.setattr(attribute, previous)?;
                 }
-                output?
+                result?;
             }
             Self::Override {
                 kind,
@@ -135,11 +134,11 @@ impl Render for StockNode {
                 // The cached language or timezone is stale inside the override.
                 let date_cache = std::mem::take(&mut context.date_cache);
                 let previous_format = std::mem::take(&mut context.number_format);
-                let output = nodes.render(py, template, context);
+                let result = nodes.render_into(py, template, context, output);
                 context.number_format = previous_format;
                 context.date_cache = date_cache;
                 scope.call_method1("__exit__", (py.None(), py.None(), py.None()))?;
-                output?
+                result?;
             }
             Self::Translate {
                 root,
@@ -159,20 +158,19 @@ impl Render for StockNode {
                             .is_none_or(|context| matches!(context, TagElement::Text(_))),
                         _ => false,
                     };
-                let output = if fixed {
+                let translation = if fixed {
                     cache.get_or_try_init(py, || self.render_translation(py, template, context))?
                 } else {
                     self.render_translation(py, template, context)?
                 };
                 if let Some(target) = target {
-                    context.insert(target.clone(), output)?;
-                    Cow::Borrowed("")
+                    context.insert(target.clone(), translation)?;
                 } else {
-                    Cow::Owned(output.extract()?)
+                    output.push_python(&translation, false)?;
                 }
             }
             Self::BlockTranslate { .. } => {
-                return self.render_block_translation(py, template, context, false);
+                self.render_block_translation(py, template, context, false, output)?;
             }
             Self::Cache {
                 timeout,
@@ -203,17 +201,30 @@ impl Render for StockNode {
                 ))?;
                 let cached = entry.get_item(0)?;
                 if cached.is_none() {
-                    let output = nodes.render(py, template, context)?;
-                    entry.get_item(1)?.call_method1(
-                        "set",
-                        (entry.get_item(2)?, output.as_ref(), entry.get_item(3)?),
-                    )?;
-                    output
+                    let mut body = Output::default();
+                    nodes.render_into(py, template, context, &mut body)?;
+                    let body = body.into_python(py)?;
+                    entry
+                        .get_item(1)?
+                        .call_method1("set", (entry.get_item(2)?, &body, entry.get_item(3)?))?;
+                    output.push_python(&body, false)?;
                 } else {
-                    Cow::Owned(Content::Py(cached).to_py(py).extract()?)
+                    output.push_python(&cached, false)?;
                 }
             }
-        })
+        }
+        Ok(())
+    }
+
+    fn render<'t>(
+        &self,
+        py: Python<'_>,
+        template: TemplateString<'t>,
+        context: &mut Context,
+    ) -> RenderResult<'t> {
+        let mut output = Output::default();
+        self.render_into(py, template, context, &mut output)?;
+        Ok(Cow::Owned(output.into_string(py)?))
     }
 }
 
@@ -314,13 +325,14 @@ impl StockNode {
         clippy::too_many_lines,
         reason = "follows Django's BlockTranslateNode.render step by step"
     )]
-    fn render_block_translation<'t>(
+    fn render_block_translation(
         &self,
         py: Python<'_>,
-        template: TemplateString<'t>,
+        template: TemplateString<'_>,
         context: &mut Context,
         nested: bool,
-    ) -> RenderResult<'t> {
+        output: &mut Output,
+    ) -> super::RenderIntoResult {
         let Self::BlockTranslate {
             singular,
             plural,
@@ -405,8 +417,9 @@ impl StockNode {
                     None => context.invalid_value(py, Some(name))?,
                 };
                 // Django renders each value as `{{ name }}` would.
-                let output = Content::Py(input).render(context)?;
-                data.set_item(name, output.as_ref())?;
+                let mut text = Output::default();
+                Content::Py(input).render_into(context, &mut text)?;
+                data.set_item(name, text.into_python(py)?)?;
             }
             let result = match message.rem(&data) {
                 Ok(result) => result,
@@ -430,29 +443,29 @@ impl StockNode {
         if let Some(scope) = scope {
             scope.call_method1("__exit__", (py.None(), py.None(), py.None()))?;
         }
-        let output = result?;
-        if output.is_none() {
+        let translation = result?;
+        if translation.is_none() {
             let override_scope = service
                 .getattr("override")?
                 .call1(("language", py.None()))?;
             override_scope.call_method0("__enter__")?;
             let date_cache = std::mem::take(&mut context.date_cache);
             let previous_format = std::mem::take(&mut context.number_format);
-            let output = self.render_block_translation(py, template, context, true);
+            let result = self.render_block_translation(py, template, context, true, output);
             context.number_format = previous_format;
             context.date_cache = date_cache;
             override_scope.call_method1("__exit__", (py.None(), py.None(), py.None()))?;
-            return output;
+            return result;
         }
         if let Some(target) = target {
             let safe = py
                 .import("django.utils.safestring")?
                 .getattr("mark_safe")?
-                .call1((output,))?;
+                .call1((translation,))?;
             context.insert(target.clone(), safe)?;
-            Ok(Cow::Borrowed(""))
         } else {
-            Ok(Cow::Owned(output.extract()?))
+            output.push_python(&translation, false)?;
         }
+        Ok(())
     }
 }

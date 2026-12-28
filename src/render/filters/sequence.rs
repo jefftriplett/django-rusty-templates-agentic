@@ -203,10 +203,8 @@ impl ResolveFilter for LastFilter {
                         "SafeData",
                     )?)? =>
             {
-                let last = last.extract::<String>()?;
-                Ok(Some(Content::String(ContentString::HtmlSafe(Cow::Owned(
-                    last,
-                )))))
+                let safe_string = SAFESTRING.import(py, "django.utils.safestring", "SafeString")?;
+                Ok(Some(Content::Py(safe_string.call1((last,))?)))
             }
             Ok(last) => Ok(Some(Content::Py(last))),
             Err(err) => {

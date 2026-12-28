@@ -241,10 +241,9 @@ def test_render_output_protocol_errors_preserve_identity(
 
 @pytest.mark.parametrize("autoescape", [True, False])
 def test_render_output_surrogate_behavior(engine_options, autoescape):
-    # Native output has always required valid UTF-8; changing the buffer must
-    # neither silently replace a surrogate nor panic on it.
-    with pytest.raises(UnicodeEncodeError):
-        render(Engine, "{{ value }}", {"value": "\ud800"}, engine_options, autoescape)
+    # Rust strings can't hold a surrogate, but Django renders it.
+    arguments = ("{{ value }}", {"value": "\ud800"}, engine_options, autoescape)
+    assert render(Engine, *arguments) == render(DjangoEngine, *arguments) == "\ud800"
 
 
 def test_render_output_live_formatting_flags(engine_options):

@@ -1,15 +1,18 @@
-//! Filters on long text outside ASCII, where Django's own can be faster.
+//! Text that Django's own filters suit better than the native ones: long text
+//! outside ASCII, where they can be faster, and lone surrogates.
 //!
 //! Python stores such text in its own encoding and has fast string methods for
 //! it. The native filters first convert it to UTF-8 and their result back,
 //! which costs more than the work itself.
 
+use pyo3::exceptions::PyUnicodeEncodeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyString;
 
 use super::is_exact_safe_string;
 use super::python::{call_django_filter, resolve_django_argument};
+use crate::error::PyRenderError;
 use crate::filters::{FilterType, HumanizeKind};
 use crate::render::ResolveResult;
 use crate::render::output::{contains, piece, sample};
@@ -37,6 +40,12 @@ impl Stock {
 static ADD: Stock = Stock::new("add");
 static ADDSLASHES: Stock = Stock::new("addslashes");
 static CAPFIRST: Stock = Stock::new("capfirst");
+static ESCAPE: Stock = Stock::new("escape_filter");
+static ESCAPEJS: Stock = Stock::new("escapejs");
+static FORCE_ESCAPE: Stock = Stock::new("force_escape");
+static LINEBREAKS: Stock = Stock::new("linebreaks_filter");
+static SAFE: Stock = Stock::new("safe");
+static WORDWRAP: Stock = Stock::new("wordwrap");
 static CENTER: Stock = Stock::new("center");
 static CUT: Stock = Stock::new("cut");
 static LINEBREAKSBR: Stock = Stock::new("linebreaksbr");
@@ -85,8 +94,8 @@ impl When {
     }
 }
 
-/// A Django filter that beats the native one, with its argument.
-type Faster<'a, 'py> = (&'static str, Bound<'py, PyAny>, Option<&'a Argument>);
+/// A Django filter to call in place of the native one, with its argument.
+type DjangoCall<'a, 'py> = (&'static str, Bound<'py, PyAny>, Option<&'a Argument>);
 
 impl FilterType {
     /// Whether some text is faster in Python's encoding. Checked first, so
@@ -127,7 +136,7 @@ impl FilterType {
     fn faster_in_python<'a, 'py>(
         &'a self,
         string: &Bound<'py, PyString>,
-    ) -> PyResult<Option<Faster<'a, 'py>>> {
+    ) -> PyResult<Option<DjangoCall<'a, 'py>>> {
         let (when, stock, argument) = match self {
             Self::Add(filter) => (When::Wide(128), &ADD, Some(&filter.argument)),
             Self::AddSlashes(_) => (When::Wide(1024), &ADDSLASHES, None),
@@ -246,6 +255,97 @@ pub(super) fn resolve<'t, 'py>(
     call_django_filter(
         &function,
         Some(Content::Py(object.clone())),
+        argument,
+        py,
+        context,
+        Some(name),
+    )
+}
+
+impl FilterType {
+    /// Django's function for a native filter that reads its value as text.
+    fn stock<'a, 'py>(&'a self, py: Python<'py>) -> PyResult<Option<DjangoCall<'a, 'py>>> {
+        let (stock, argument) = match self {
+            Self::Add(filter) => (&ADD, Some(&filter.argument)),
+            Self::AddSlashes(_) => (&ADDSLASHES, None),
+            Self::Capfirst(_) => (&CAPFIRST, None),
+            Self::Center(filter) => (&CENTER, Some(&filter.argument)),
+            Self::Cut(filter) => (&CUT, Some(&filter.argument)),
+            Self::Escape(_) => (&ESCAPE, None),
+            Self::Escapejs(_) => (&ESCAPEJS, None),
+            Self::ForceEscape(_) => (&FORCE_ESCAPE, None),
+            Self::Linebreaks(_) => (&LINEBREAKS, None),
+            Self::Linebreaksbr(_) => (&LINEBREAKSBR, None),
+            Self::Linenumbers(_) => (&LINENUMBERS, None),
+            Self::Lower(_) => (&LOWER, None),
+            Self::Safe(_) => (&SAFE, None),
+            Self::Slugify(_) => (&SLUGIFY, None),
+            Self::Title(_) => (&TITLE, None),
+            Self::Upper(_) => (&UPPER, None),
+            Self::Wordcount(_) => (&WORDCOUNT, None),
+            Self::Wordwrap(filter) => (&WORDWRAP, Some(&filter.argument)),
+            _ => {
+                let django = match self {
+                    Self::Escapeseq(filter) => &filter.django,
+                    Self::Humanize(filter) => &filter.django,
+                    Self::Iriencode(filter) => &filter.django,
+                    Self::Join(filter) => &filter.django,
+                    Self::JsonScript(filter) => &filter.django,
+                    Self::Justify(filter) => &filter.django,
+                    Self::MakeList(filter) => &filter.django,
+                    Self::Phone2numeric(filter) => &filter.django,
+                    Self::Pprint(filter) => &filter.django,
+                    Self::Safeseq(filter) => &filter.django,
+                    Self::Slice(filter) => &filter.django,
+                    Self::Stringformat(filter) => &filter.django,
+                    Self::Striptags(filter) => &filter.django,
+                    Self::TruncateChars(filter) => &filter.django,
+                    Self::TruncateCharsHtml(filter) => &filter.django,
+                    Self::TruncateWords(filter) => &filter.django,
+                    Self::TruncateWordsHtml(filter) => &filter.django,
+                    Self::UnorderedList(filter) => &filter.django,
+                    Self::Urlencode(filter) => &filter.django,
+                    Self::Urlize(filter) => &filter.django,
+                    Self::Urlizetrunc(filter) => &filter.django,
+                    _ => return Ok(None),
+                };
+                return Ok(Some((
+                    django.name,
+                    django.filter.bind(py).clone(),
+                    django.argument.as_ref(),
+                )));
+            }
+        };
+        let function = stock
+            .function
+            .import(py, "django.template.defaultfilters", stock.name)?;
+        Ok(Some((stock.name, function.clone(), argument)))
+    }
+}
+
+/// Django's result after a native filter failed on a lone surrogate, which
+/// Rust text can't hold. `None` when `error` is something else.
+pub(super) fn after_surrogate<'t, 'py>(
+    filter: &FilterType,
+    value: Option<Bound<'py, PyAny>>,
+    error: &PyRenderError,
+    py: Python<'py>,
+    template: TemplateString<'t>,
+    context: &mut Context,
+) -> ResolveResult<'t, 'py> {
+    let PyRenderError::PyErr(error) = error else {
+        return Ok(None);
+    };
+    if !error.is_instance_of::<PyUnicodeEncodeError>(py) {
+        return Ok(None);
+    }
+    let (Some(value), Some((name, function, argument))) = (value, filter.stock(py)?) else {
+        return Ok(None);
+    };
+    let argument = resolve_django_argument(argument, py, template, context)?;
+    call_django_filter(
+        &function,
+        Some(Content::Py(value)),
         argument,
         py,
         context,
