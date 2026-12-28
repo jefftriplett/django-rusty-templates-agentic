@@ -337,8 +337,23 @@ pub mod django_rusty_templates {
             }
         }
 
+        /// Send later lookups through the Python loader objects.
+        fn _customized(&self) {
+            self.engine
+                .loaders_customized
+                .store(true, Ordering::Relaxed);
+        }
+
+        /// The cache as a dict. The caller can edit it, which the native
+        /// lookup would not see.
         #[getter(get_template_cache)]
         fn get_template_cache<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+            self._customized();
+            self._template_cache(py)
+        }
+
+        /// `get_template_cache` for our own code, which only reads it.
+        fn _template_cache<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
             self.with_loader(py, |loader| match loader {
                 Loader::Cached(loader) => loader.view(py, &self.path, &self.engine),
                 _ => Ok(PyDict::new(py)),
@@ -858,6 +873,9 @@ pub mod django_rusty_templates {
         debug: AtomicBool,
         template_loaders: Mutex<Vec<Loader>>,
         source_lookup: SourceLookup,
+        /// Set once Python code may have changed a loader object, so lookups
+        /// must go through those objects. See `needs_django_get_template`.
+        loaders_customized: AtomicBool,
         string_if_invalid: String,
         pub file_charset: String,
         configuration: Option<Py<PyDict>>,
@@ -985,6 +1003,7 @@ pub mod django_rusty_templates {
                 debug: AtomicBool::new(false),
                 template_loaders: Mutex::new(Vec::new()),
                 source_lookup: SourceLookup::Native,
+                loaders_customized: AtomicBool::new(false),
                 string_if_invalid: String::new(),
                 file_charset: "utf-8".to_string(),
                 configuration: None,
@@ -1155,8 +1174,10 @@ pub mod django_rusty_templates {
         /// It always does once a test or tool has replaced `find_template`
         /// on the engine. From Django 6.0 it also does for `name#partial`,
         /// which gives one of Django's partial templates, and once anything
-        /// has asked for the Python loader objects, which it may have
-        /// patched. Any other lookup is native.
+        /// has set an attribute on a Python loader object, changed a list of
+        /// loaders or asked for a loader's cache. Reading the loaders, as
+        /// Django's autoreloader does, changes nothing. Any other lookup is
+        /// native.
         fn needs_django_get_template(
             slf: &Bound<'_, Self>,
             template_name: &Bound<'_, PyAny>,
@@ -1165,13 +1186,17 @@ pub mod django_rusty_templates {
             if dict.contains(intern!(slf.py(), "find_template"))? {
                 return Ok(true);
             }
-            if slf.borrow().engine.django_series < (6, 0) {
-                return Ok(false);
-            }
+            let customized = {
+                let engine = &slf.borrow().engine;
+                if engine.django_series < (6, 0) {
+                    return Ok(false);
+                }
+                engine.loaders_customized.load(Ordering::Relaxed)
+            };
             let partial = template_name
                 .cast::<PyString>()
                 .is_ok_and(|name| name.to_str().is_ok_and(|name| name.contains('#')));
-            Ok(partial || dict.contains(intern!(slf.py(), "_template_loaders"))?)
+            Ok(partial || customized)
         }
     }
 
@@ -1346,6 +1371,7 @@ pub mod django_rusty_templates {
                 } else {
                     SourceLookup::Native
                 },
+                loaders_customized: AtomicBool::new(false),
                 template_loaders: template_loaders.into(),
                 string_if_invalid,
                 file_charset,
@@ -1894,16 +1920,17 @@ pub mod django_rusty_templates {
                 .lock_py_attached(py)
                 .expect("Mutex should not be poisoned")
                 .len();
-            let wrap = py
-                .import("django_rusty_templates.loaders")?
-                .getattr("wrap_loader")?;
-            let loaders = PyList::empty(py);
-            for index in 0..count {
-                loaders.append(wrap.call1((LoaderView {
+            let views: Vec<_> = (0..count)
+                .map(|index| LoaderView {
                     engine: engine.clone(),
                     path: vec![index],
-                },))?)?;
-            }
+                })
+                .collect();
+            let loaders = py
+                .import("django_rusty_templates.loaders")?
+                .getattr("wrap_loaders")?
+                .call1((views,))?
+                .cast_into::<PyList>()?;
             dict.set_item("_template_loaders", &loaders)?;
             Ok(loaders)
         }

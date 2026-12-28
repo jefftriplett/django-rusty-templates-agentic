@@ -1,6 +1,6 @@
 """Django loader interfaces backed by the native loader state."""
 
-from functools import cached_property
+from functools import cached_property, wraps
 
 from django.template import Origin
 from django.template.loaders.base import Loader as BaseLoader
@@ -20,9 +20,40 @@ class LoaderOrigin(Origin):
         return self._native_origin.loader_name
 
 
+def _customizing(name):
+    method = getattr(list, name)
+
+    @wraps(method)
+    def change(self, *args, **kwargs):
+        self._customized()
+        return method(self, *args, **kwargs)
+
+    return change
+
+
+class LoaderList(list):
+    """A list of loaders that tells the engine when it is changed."""
+
+    def __init__(self, loaders, customized):
+        super().__init__(loaders)
+        self._customized = customized
+
+    for _name in (
+        "__delitem__ __iadd__ __imul__ __setitem__ append clear extend insert pop "
+        "remove reverse sort"
+    ).split():
+        locals()[_name] = _customizing(_name)
+    del _name
+
+
 class Loader(BaseLoader):
     def __init__(self, native):
-        self._native = native
+        self.__dict__["_native"] = native
+
+    def __setattr__(self, name, value):
+        # The native lookup wouldn't see a patched loader.
+        self._native._customized()
+        super().__setattr__(name, value)
 
     def __getattr__(self, name):
         return getattr(self._native, name)
@@ -32,7 +63,7 @@ class Loader(BaseLoader):
 
     @cached_property
     def loaders(self):
-        return [wrap_loader(loader) for loader in self._native.loaders]
+        return wrap_loaders(self._native.loaders)
 
     def get_dirs(self):
         if self._native.is_cached and self._native.has_external:
@@ -59,8 +90,17 @@ class Loader(BaseLoader):
     def get_contents(self, origin):
         return self._native.get_contents(getattr(origin, "_native_origin", origin))
 
+    def _template_cache(self):
+        """The cache to read. Unlike `get_template_cache`, not for changing."""
+        replaced = self.__dict__.get("get_template_cache")
+        return self._native._template_cache() if replaced is None else replaced
+
     def reset(self):
-        super().reset()
+        # Django's cached loader clears `self.get_template_cache`. Give it a
+        # loader that already has the cache, so this isn't seen as a change.
+        view = object.__new__(type(self))
+        view.__dict__.update(self.__dict__, get_template_cache=self._template_cache())
+        super(Loader, view).reset()
         self._native.reset()
 
 
@@ -95,3 +135,9 @@ def wrap_loader(native):
     if native.has_external:
         return ExternalLoaderView(native)
     return Loader(native)
+
+
+def wrap_loaders(natives):
+    loaders = [wrap_loader(native) for native in natives]
+    customized = natives[0]._customized if natives else lambda: None
+    return LoaderList(loaders, customized)
