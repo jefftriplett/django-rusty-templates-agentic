@@ -315,11 +315,7 @@ pub mod django_rusty_templates {
                 .into_any());
             }
             if self.name(py) == "django.template.loaders.app_directories.Loader" {
-                return Ok(PyList::new(
-                    py,
-                    crate::loaders::get_app_template_dirs(py, "templates")?,
-                )?
-                .into_any());
+                return crate::loaders::get_app_template_dirs(py);
             }
             let dirs = PyList::empty(py);
             for loader in self.loaders(py) {
