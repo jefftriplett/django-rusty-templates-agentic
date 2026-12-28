@@ -105,6 +105,8 @@ def run_pytest(mode, pytest_args):
             },
             capture_output=True,
             text=True,
+            # Failing tests can print lone surrogates, which Linux writes as raw bytes.
+            errors="replace",
         )
         summary = completed.stdout.strip().splitlines()[-1:] or ["(no output)"]
         print(f"==> {mode}: {' '.join(command[2:])}\n    {summary[0]}", flush=True)
