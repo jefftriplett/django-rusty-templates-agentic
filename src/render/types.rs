@@ -34,7 +34,6 @@ use super::timesince::TimeStrings;
 use crate::error::{AnnotatePyErr, PyRenderError, RenderError};
 use crate::language_cache::{LanguageCache, LanguageInfo};
 use crate::parse::CycleId;
-use crate::render::RenderResult;
 use crate::render::dateformat::DateCache;
 use crate::template::django_rusty_templates::{Engine, Template, get_template, select_template};
 use crate::utils::PyResultMethods;
@@ -1735,21 +1734,23 @@ impl Context {
         }
     }
 
-    pub fn render_partial(&mut self, py: Python<'_>, body: &Template) -> RenderResult<'static> {
+    pub fn render_partial_into(
+        &mut self,
+        py: Python<'_>,
+        body: &Template,
+        output: &mut super::output::Output,
+    ) -> super::RenderIntoResult {
         if let Some(context) = &self.formatting_context {
-            let output = py
+            let rendered = py
                 .import("django_rusty_templates.inheritance")?
                 .getattr("render_partial_body")?
-                .call1((Py::new(py, body.clone())?, context.bind(py)))?
-                .extract()?;
-            return Ok(Cow::Owned(output));
+                .call1((Py::new(py, body.clone())?, context.bind(py)))?;
+            return Ok(output.push_python(&rendered, false)?);
         }
         let previous = std::mem::replace(&mut self.changed_states, vec![HashMap::new()]);
-        let output = body
-            .render(py, self)
-            .map(|output| Cow::Owned(output.into_owned()));
+        let result = body.render_into(py, self, output);
         self.changed_states = previous;
-        output
+        result
     }
 
     pub fn next_cycle_index(

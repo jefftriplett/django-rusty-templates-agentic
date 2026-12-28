@@ -776,6 +776,86 @@ impl Render for Tag {
                         error => error,
                     })
             }
+            Self::Stock { node, at } => node
+                .render_into(py, template, context, output)
+                .inspect_err(|error| {
+                    if let PyRenderError::PyErr(error) = error
+                        && !error
+                            .value(py)
+                            .hasattr("_rusty_token_span")
+                            .unwrap_or(false)
+                    {
+                        let _ = error.value(py).setattr("_rusty_token_span", at);
+                    }
+                }),
+            Self::PartialDef { definition, inline } => {
+                if *inline {
+                    let owner = context
+                        .current_template
+                        .as_ref()
+                        .expect("inside a template")
+                        .clone();
+                    owner.render_body_into(py, &definition.nodes, context, output)?;
+                }
+                Ok(())
+            }
+            Self::Partial { name, at } => {
+                let owner = context
+                    .current_template
+                    .as_ref()
+                    .expect("inside a template")
+                    .clone();
+                let definition = owner.native_partials().get(name).ok_or_else(|| {
+                    TemplateSyntaxError::new_err(format!(
+                        "Partial '{name}' is not defined in the current template."
+                    ))
+                    .annotate(py, *at, "here", template)
+                })?;
+                let body = owner.block_template(definition.nodes.clone());
+                context.render_partial_into(py, &body, output)
+            }
+            Self::IfChanged {
+                id,
+                values,
+                truthy,
+                falsey,
+            } => {
+                let mut rendered = None;
+                let comparison = if values.is_empty() {
+                    let mut body = Output::default();
+                    truthy.render_into(py, template, context, &mut body)?;
+                    let body = body.into_python(py)?;
+                    rendered = Some(body.clone());
+                    body.into_any()
+                } else {
+                    let list = PyList::empty(py);
+                    for value in values {
+                        let value = value.resolve(
+                            py,
+                            template,
+                            context,
+                            ResolveFailures::IgnoreVariableDoesNotExist,
+                        )?;
+                        list.append(
+                            value.map_or_else(|| py.None().into_bound(py), |value| value.to_py(py)),
+                        )?;
+                    }
+                    list.into_any()
+                };
+                if context.has_changed(py, *id, comparison)? {
+                    match rendered {
+                        Some(body) if !body.is_empty()? => {
+                            output.push_python(&body, false)?;
+                            Ok(())
+                        }
+                        _ => truthy.render_into(py, template, context, output),
+                    }
+                } else {
+                    falsey.render_into(py, template, context, output)
+                }
+            }
+            Self::Cycle(cycle) => cycle.render_into(py, template, context, output),
+            Self::FirstOf(firstof) => firstof.render_into(py, template, context, output),
             Self::Verbatim(nodes) => nodes.render_into(py, template, context, output),
             Self::FilterBlock { filters, nodes } => {
                 let mut body = Output::default();
@@ -827,49 +907,6 @@ impl Render for Tag {
         context: &mut Context,
     ) -> RenderResult<'t> {
         Ok(match self {
-            Self::Stock { node, at } => {
-                node.render(py, template, context).inspect_err(|error| {
-                    if let PyRenderError::PyErr(error) = error
-                        && !error
-                            .value(py)
-                            .hasattr("_rusty_token_span")
-                            .unwrap_or(false)
-                    {
-                        let _ = error.value(py).setattr("_rusty_token_span", at);
-                    }
-                })?
-            }
-            Self::PartialDef { definition, inline } => {
-                if *inline {
-                    let owner = context
-                        .current_template
-                        .as_ref()
-                        .expect("inside a template")
-                        .clone();
-                    Cow::Owned(
-                        owner
-                            .render_body(py, &definition.nodes, context)?
-                            .into_owned(),
-                    )
-                } else {
-                    Cow::Borrowed("")
-                }
-            }
-            Self::Partial { name, at } => {
-                let owner = context
-                    .current_template
-                    .as_ref()
-                    .expect("inside a template")
-                    .clone();
-                let definition = owner.native_partials().get(name).ok_or_else(|| {
-                    TemplateSyntaxError::new_err(format!(
-                        "Partial '{name}' is not defined in the current template."
-                    ))
-                    .annotate(py, *at, "here", template)
-                })?;
-                let body = owner.block_template(definition.nodes.clone());
-                Cow::Owned(context.render_partial(py, &body)?.into_owned())
-            }
             Self::Block { name, nodes } => {
                 // A native child's override is in the native block stack,
                 // which Django's block context doesn't hold.
@@ -988,47 +1025,19 @@ impl Render for Tag {
                 context.insert(group.asvar.clone(), results.into_any())?;
                 Cow::Borrowed("")
             }
-            Self::IfChanged {
-                id,
-                values,
-                truthy,
-                falsey,
-            } => {
-                let mut output = None;
-                let comparison = if values.is_empty() {
-                    let rendered = truthy.render(py, template, context)?.into_owned();
-                    let value = PyString::new(py, &rendered).into_any();
-                    output = Some(rendered);
-                    value
-                } else {
-                    let list = PyList::empty(py);
-                    for value in values {
-                        let value = value.resolve(
-                            py,
-                            template,
-                            context,
-                            ResolveFailures::IgnoreVariableDoesNotExist,
-                        )?;
-                        list.append(
-                            value.map_or_else(|| py.None().into_bound(py), |value| value.to_py(py)),
-                        )?;
-                    }
-                    list.into_any()
-                };
-                if context.has_changed(py, *id, comparison)? {
-                    match output {
-                        Some(output) if !output.is_empty() => Cow::Owned(output),
-                        _ => truthy.render(py, template, context)?,
-                    }
-                } else {
-                    falsey.render(py, template, context)?
-                }
-            }
             Self::ResetCycle(id) => {
                 context.reset_cycle(py, *id)?;
                 Cow::Borrowed("")
             }
-            Self::With { .. } | Self::FilterBlock { .. } | Self::Spaceless(_) => {
+            Self::With { .. }
+            | Self::FilterBlock { .. }
+            | Self::Spaceless(_)
+            | Self::Stock { .. }
+            | Self::PartialDef { .. }
+            | Self::Partial { .. }
+            | Self::IfChanged { .. }
+            | Self::Cycle(_)
+            | Self::FirstOf(_) => {
                 let mut output = Output::default();
                 self.render_into(py, template, context, &mut output)?;
                 Cow::Owned(output.into_string(py)?)
@@ -1064,7 +1073,6 @@ impl Render for Tag {
                     Cow::Owned(result)
                 }
             }
-            Self::Cycle(cycle) => cycle.render(py, template, context)?,
             Self::Autoescape { enabled, nodes } => {
                 let autoescape = context.autoescape;
                 context.autoescape = enabled.into();
@@ -1139,7 +1147,6 @@ impl Render for Tag {
             Self::Lorem(lorem) => lorem.render(py, template, context)?,
             Self::Comment(_) => Cow::Borrowed(""),
             Self::Now(now) => now.render(py, template, context)?,
-            Self::FirstOf(firstof) => firstof.render(py, template, context)?,
             Self::TemplateTag(template_tag) => Cow::Borrowed(template_tag.output()),
         })
     }
@@ -1382,22 +1389,9 @@ impl<'t, 'py> IncludeTemplate<'py> {
         at: At,
         template: TemplateString<'t>,
     ) -> RenderResult<'t> {
-        match self {
-            Self::Template(template) => {
-                let mut output = Output::with_capacity(template.template.len());
-                Template::render_shared_into(template, py, context, &mut output)?;
-                Ok(Cow::Owned(output.into_string(py)?))
-            }
-            Self::Callable(callable) => {
-                let py_context = build_pycontext(py, context)?;
-                let result = callable.call1((py_context.clone(),));
-                retrieve_context(py, py_context, context);
-                match result {
-                    Ok(content) => Ok(Cow::Owned(content.to_string())),
-                    Err(error) => Err(error.annotate(py, at, "here", template).into()),
-                }
-            }
-        }
+        let mut output = Output::default();
+        self.render_into(py, context, at, template, &mut output)?;
+        Ok(Cow::Owned(output.into_string(py)?))
     }
 
     fn render_into(
@@ -1410,9 +1404,14 @@ impl<'t, 'py> IncludeTemplate<'py> {
     ) -> super::RenderIntoResult {
         match self {
             Self::Template(template) => Template::render_shared_into(template, py, context, output),
-            Self::Callable(_) => {
-                output.push_str(&self.render(py, context, at, template)?);
-                Ok(())
+            Self::Callable(callable) => {
+                let py_context = build_pycontext(py, context)?;
+                let result = callable.call1((py_context.clone(),));
+                retrieve_context(py, py_context, context);
+                match result {
+                    Ok(content) => Ok(output.push_python(&content.str()?.into_any(), false)?),
+                    Err(error) => Err(error.annotate(py, at, "here", template).into()),
+                }
             }
         }
     }
@@ -2510,12 +2509,13 @@ impl Render for Lorem {
 }
 
 impl Render for FirstOf {
-    fn render<'t>(
+    fn render_into(
         &self,
         py: Python<'_>,
-        template: TemplateString<'t>,
+        template: TemplateString<'_>,
         context: &mut Context,
-    ) -> RenderResult<'t> {
+        output: &mut Output,
+    ) -> super::RenderIntoResult {
         for var in &self.vars {
             if let Some(content) = var.resolve(
                 py,
@@ -2529,10 +2529,11 @@ impl Render for FirstOf {
                     // autoescape on, that is the escaped output marked safe,
                     // which the native output path already produces.
                     let rendered = if context.autoescape && context.formatting_context.is_none() {
-                        let output = content.render(context)?;
+                        let mut text = Output::default();
+                        content.render_into(context, &mut text)?;
                         FIRSTOF_SAFE_STRING
                             .import(py, "django.utils.safestring", "SafeString")?
-                            .call1((output.as_ref(),))?
+                            .call1((text.into_python(py)?,))?
                     } else {
                         crate::fallbacks::record("format", "render_value_in_context");
                         RENDER_FIRSTOF_VALUE
@@ -2540,17 +2541,27 @@ impl Render for FirstOf {
                             .call1((content.to_py(py), context.django_context(py)?))?
                     };
                     context.insert(asvar.clone(), rendered)?;
-                    return Ok(Cow::Borrowed(""));
+                    return Ok(());
                 }
 
-                let format = content.render(context)?.to_string();
-                return Ok(Cow::Owned(format));
+                return Ok(content.render_into(context, output)?);
             }
         }
         if let Some(asvar) = &self.asvar {
             context.insert(asvar.clone(), PyString::new(py, "").into_any())?;
         }
-        Ok(Cow::Borrowed(""))
+        Ok(())
+    }
+
+    fn render<'t>(
+        &self,
+        py: Python<'_>,
+        template: TemplateString<'t>,
+        context: &mut Context,
+    ) -> RenderResult<'t> {
+        let mut output = Output::default();
+        self.render_into(py, template, context, &mut output)?;
+        Ok(Cow::Owned(output.into_string(py)?))
     }
 }
 
@@ -2593,64 +2604,112 @@ impl NamedCycle {
 }
 
 impl Render for SimpleCycle {
+    fn render_into(
+        &self,
+        py: Python<'_>,
+        template: TemplateString<'_>,
+        context: &mut Context,
+        output: &mut Output,
+    ) -> super::RenderIntoResult {
+        let ResolvedCycleValue { at, content } = self.resolve_next(py, template, context)?;
+        let Some(content) = content else {
+            return Ok(());
+        };
+
+        Ok(content
+            .render_into(context, output)
+            .map_err(|error| error.annotate(py, at, "here", template))?)
+    }
+
     fn render<'t>(
         &self,
         py: Python<'_>,
         template: TemplateString<'t>,
         context: &mut Context,
     ) -> RenderResult<'t> {
-        let ResolvedCycleValue { at, content } = self.resolve_next(py, template, context)?;
-        let Some(content) = content else {
-            return Ok(Cow::Borrowed(""));
-        };
-
-        Ok(content
-            .render(context)
-            .map_err(|error| error.annotate(py, at, "here", template))?)
+        let mut output = Output::default();
+        self.render_into(py, template, context, &mut output)?;
+        Ok(Cow::Owned(output.into_string(py)?))
     }
 }
 
 impl Render for NamedCycle {
+    fn render_into(
+        &self,
+        py: Python<'_>,
+        template: TemplateString<'_>,
+        context: &mut Context,
+        output: &mut Output,
+    ) -> super::RenderIntoResult {
+        let ResolvedCycleValue { at, content } = self.resolve_and_store(py, template, context)?;
+        let Some(content) = content else {
+            return Ok(());
+        };
+
+        Ok(content
+            .render_into(context, output)
+            .map_err(|error| error.annotate(py, at, "here", template))?)
+    }
+
     fn render<'t>(
         &self,
         py: Python<'_>,
         template: TemplateString<'t>,
         context: &mut Context,
     ) -> RenderResult<'t> {
-        let ResolvedCycleValue { at, content } = self.resolve_and_store(py, template, context)?;
-        let Some(content) = content else {
-            return Ok(Cow::Borrowed(""));
-        };
-
-        Ok(content
-            .render(context)
-            .map_err(|error| error.annotate(py, at, "here", template))?)
+        let mut output = Output::default();
+        self.render_into(py, template, context, &mut output)?;
+        Ok(Cow::Owned(output.into_string(py)?))
     }
 }
 
 impl Render for SilentNamedCycle {
+    fn render_into(
+        &self,
+        py: Python<'_>,
+        template: TemplateString<'_>,
+        context: &mut Context,
+        _output: &mut Output,
+    ) -> super::RenderIntoResult {
+        self.cycle.resolve_and_store(py, template, context)?;
+        Ok(())
+    }
+
     fn render<'t>(
         &self,
         py: Python<'_>,
         template: TemplateString<'t>,
         context: &mut Context,
     ) -> RenderResult<'t> {
-        self.cycle.resolve_and_store(py, template, context)?;
-        Ok(Cow::Borrowed(""))
+        let mut output = Output::default();
+        self.render_into(py, template, context, &mut output)?;
+        Ok(Cow::Owned(output.into_string(py)?))
     }
 }
 
 impl Render for Cycle {
+    fn render_into(
+        &self,
+        py: Python<'_>,
+        template: TemplateString<'_>,
+        context: &mut Context,
+        output: &mut Output,
+    ) -> super::RenderIntoResult {
+        match self {
+            Self::Simple(cycle) => cycle.render_into(py, template, context, output),
+            Self::Named(cycle) => cycle.render_into(py, template, context, output),
+            Self::SilentNamed(cycle) => cycle.render_into(py, template, context, output),
+        }
+    }
+
     fn render<'t>(
         &self,
         py: Python<'_>,
         template: TemplateString<'t>,
         context: &mut Context,
     ) -> RenderResult<'t> {
-        match self {
-            Self::Simple(cycle) => cycle.render(py, template, context),
-            Self::Named(cycle) => cycle.render(py, template, context),
-            Self::SilentNamed(cycle) => cycle.render(py, template, context),
-        }
+        let mut output = Output::default();
+        self.render_into(py, template, context, &mut output)?;
+        Ok(Cow::Owned(output.into_string(py)?))
     }
 }

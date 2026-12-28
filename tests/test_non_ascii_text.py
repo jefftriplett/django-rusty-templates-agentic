@@ -3,6 +3,7 @@ Python string, and some filters call Django's. Each case has text on both sides
 of the lengths where that starts, which are 64 to 4096 characters."""
 
 import pytest
+from django.core.cache import cache
 from django.template import engines
 from django.template.backends.django import DjangoTemplates
 from django.utils.safestring import SafeString, mark_safe
@@ -132,6 +133,14 @@ def test_filters(text, filters, autoescape):
         "{% ifchanged %}{{ text }}{% endifchanged %}",
         "{% ifchanged text %}{{ text }}{% else %}no{% endifchanged %}",
         "{% verbatim %}{{ text }}é{% endverbatim %}{{ text }}",
+        "{% if n %}{{ text }}{% endif %}{% if not n %}a{% else %}{{ text }}{% endif %}",
+        "{% cycle text other as c %}{{ c }}{% cycle c %}",
+        "{% firstof missing text as t %}{{ t }}",
+        "{% load cache %}{% cache 0 'a' n %}{{ text }}{% endcache %}",
+        "{% load l10n %}{% localize on %}{{ text }}{% endlocalize %}",
+        "{% load tz %}{% timezone 'UTC' %}{{ text }}{% endtimezone %}",
+        "{% load i18n %}{% language 'fr' %}{{ text }}{% endlanguage %}",
+        "{% load i18n %}{% blocktranslate %}a {{ text }} b{% endblocktranslate %}",
         "{% block a %}{{ text }}{% block b %}é{{ text }}{% endblock %}{% endblock %}",
     ],
 )
@@ -143,6 +152,14 @@ def test_tags(text, source):
             assert_matches_django(
                 source, {"text": kind(value), "other": value + "é", "n": size}
             )
+
+
+@pytest.mark.parametrize("text", TEXTS.values(), ids=TEXTS)
+def test_translate(text):
+    source = "{% load i18n %}{% translate text %}{% translate text as t %}{{ t }}"
+    for size in SIZES:
+        for kind in (str, mark_safe):
+            assert_matches_django(source, {"text": kind(sized(text, size))})
 
 
 @pytest.mark.parametrize("size", [10, 255, 256, 4095, 4096, 9000])
@@ -177,3 +194,19 @@ def test_inheritance_and_includes(text, tmp_path):
     )
     assert actual == expected
     assert actual.count("part ") == 1
+
+
+@pytest.mark.parametrize("text", TEXTS.values(), ids=TEXTS)
+def test_cached_fragment_is_read_back(text):
+    text = sized(text, 2000)
+    source = "{% load cache %}{% cache 60 name %}<{{ text }}>{% endcache %}"
+    cache.clear()
+    try:
+        first = render("rusty", source, {"text": text, "name": "a"})
+        second = render("rusty", source, {"text": "changed", "name": "a"})
+        # Django reads what Rusty stored.
+        third = render("django", source, {"text": "changed", "name": "a"})
+    finally:
+        cache.clear()
+    assert first == second == third
+    assert first == render("django", "<{{ text }}>", {"text": text})

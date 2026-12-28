@@ -118,6 +118,28 @@ impl ResolveFilter for FilterType {
         {
             return Ok(Some(result));
         }
+        let object = match &variable {
+            Some(Content::Py(object)) => Some(object.clone()),
+            _ => None,
+        };
+        let result = self.resolve_native(variable, py, template, context);
+        if let Err(error) = &result
+            && let Some(result) = wide::after_surrogate(self, object, error, py, template, context)?
+        {
+            return Ok(Some(result));
+        }
+        result
+    }
+}
+
+impl FilterType {
+    fn resolve_native<'t, 'py>(
+        &self,
+        variable: Option<Content<'t, 'py>>,
+        py: Python<'py>,
+        template: TemplateString<'t>,
+        context: &mut Context,
+    ) -> ResolveResult<'t, 'py> {
         match self {
             Self::AdminUrl(filter) => python::admin_url(filter, variable, py, template, context),
             Self::Add(filter) => filter.resolve(variable, py, template, context),

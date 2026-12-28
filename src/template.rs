@@ -2774,17 +2774,6 @@ pub mod django_rusty_templates {
             self.render_body_with_owner_into(py, &self.nodes, context, output, owner)
         }
 
-        pub(crate) fn render_body<'a>(
-            &'a self,
-            py: Python<'_>,
-            nodes: &[TokenTree],
-            context: &mut Context,
-        ) -> RenderResult<'a> {
-            let mut output = Output::with_capacity(self.template.len());
-            self.render_body_into(py, nodes, context, &mut output)?;
-            Ok(Cow::Owned(output.into_string(py)?))
-        }
-
         pub(crate) fn render_body_into(
             &self,
             py: Python<'_>,

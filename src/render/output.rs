@@ -1,6 +1,7 @@
 //! The text of a render, kept so that non-ASCII Python strings need no
 //! conversion to UTF-8 and back.
 
+use pyo3::exceptions::PyUnicodeEncodeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString};
 
@@ -59,7 +60,19 @@ impl Output {
             self.push_piece(piece.unbind());
             return Ok(());
         }
-        append_python_string(value, escape, &mut self.text)
+        let length = self.text.len();
+        match append_python_string(value, escape, &mut self.text) {
+            // Rust text can't hold a lone surrogate.
+            Err(error) if error.is_instance_of::<PyUnicodeEncodeError>(value.py()) => {
+                self.text.truncate(length);
+                match piece(string, escape)? {
+                    Some(piece) => self.push_piece(piece.unbind()),
+                    None => return Err(error),
+                }
+                Ok(())
+            }
+            result => result,
+        }
     }
 
     /// Sets `string`, an exact `str`, aside unchanged.
