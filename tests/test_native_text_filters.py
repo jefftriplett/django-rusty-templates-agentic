@@ -137,7 +137,6 @@ def test_special_titlecase_stays_native(safe, text):
         "https://例子.com/🙂?q=é&amp;x=1#δοκιμή",
         "https://example.org/&#233;?q=%C3%A9",
         "https://example.com/)é)",
-        "https://a.com/" + "é" * 2034,
     ],
 )
 def test_native_unicode_link(safe, expression, text):
@@ -147,6 +146,17 @@ def test_native_unicode_link(safe, expression, text):
     with capture_fallbacks() as report:
         assert Engine().from_string(source).render(Context(data)) == expected
     assert report == {"dispatch": {"filter": 1}}
+
+
+@pytest.mark.parametrize("safe", [False, True])
+@pytest.mark.parametrize("expression", ["urlize", "urlizetrunc:20"])
+def test_long_unicode_link(safe, expression):
+    """Django's filter is faster for these, so it may be called."""
+    text = "https://a.com/" + "é" * 2034
+    data = {"s": mark_safe(text) if safe else text}
+    source = "{{ s|" + expression + " }}"
+    expected = DjangoEngine().from_string(source).render(Context(data))
+    assert Engine().from_string(source).render(Context(data)) == expected
 
 
 @pytest.mark.parametrize("expression", FILTERS)

@@ -15,6 +15,7 @@ use super::tags::render_with_bindings;
 use super::types::Context;
 use crate::parse::TokenTree;
 use crate::render::RenderResult;
+use crate::render::output::Output;
 use crate::template::django_rusty_templates::{PyEngine, Template, TemplateSyntaxError};
 
 static MAKE_BLOCK: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -135,16 +136,16 @@ impl Context {
     }
 
     pub fn render_block(&mut self, py: Python<'_>, own: BlockEntry) -> RenderResult<'static> {
-        let mut output = String::new();
+        let mut output = Output::default();
         self.render_block_into(py, own, &mut output)?;
-        Ok(std::borrow::Cow::Owned(output))
+        Ok(std::borrow::Cow::Owned(output.into_string(py)?))
     }
 
     pub fn render_block_into(
         &mut self,
         py: Python<'_>,
         own: BlockEntry,
-        output: &mut String,
+        output: &mut Output,
     ) -> crate::render::RenderIntoResult {
         let inherited = self.inheritance_blocks.contains_key(&own.name);
         let popped = self
@@ -192,7 +193,7 @@ impl Context {
         py: Python<'_>,
         own: &Bound<'_, PyAny>,
         name: &str,
-        output: &mut String,
+        output: &mut Output,
     ) -> crate::render::RenderIntoResult {
         let live = self.django_context(py)?;
         let key =
@@ -221,9 +222,7 @@ impl Context {
             }
         }
         let rendered = own.call_method1(intern!(py, "render"), (live,))?;
-        Ok(super::types::append_python_string(
-            &rendered, false, output,
-        )?)
+        Ok(output.push_python(&rendered, false)?)
     }
 
     pub fn render_super(
@@ -281,13 +280,14 @@ impl Context {
         clippy::too_many_lines,
         reason = "follows Django's ExtendsNode.get_parent and find_template step by step"
     )]
-    pub fn render_parent(
+    pub fn render_parent_into(
         &mut self,
         py: Python<'_>,
         parent: Bound<'_, PyAny>,
         token: &str,
         variable: bool,
-    ) -> RenderResult<'static> {
+        output: &mut Output,
+    ) -> crate::render::RenderIntoResult {
         let current = self
             .current_template
             .as_ref()
@@ -319,7 +319,7 @@ impl Context {
             } else {
                 Some((self.export_blocks(py)?, self.export_history(py)?))
             };
-            let output = py
+            let rendered = py
                 .import("django_rusty_templates.inheritance")?
                 .getattr("render_native_parent")?
                 .call1((
@@ -328,9 +328,8 @@ impl Context {
                     current.origin(),
                     context.bind(py),
                     inherited,
-                ))?
-                .extract()?;
-            return Ok(std::borrow::Cow::Owned(output));
+                ))?;
+            return Ok(output.push_python(&rendered, false)?);
         }
         let parent = if !named
             && (parent.extract::<PyRef<'_, Template>>().is_ok() || parent.hasattr("_render")?)
@@ -363,9 +362,7 @@ impl Context {
                     if !cached.extends_parent() {
                         self.add_blocks(&cached);
                     }
-                    return cached
-                        .render_chain(py, self)
-                        .map(|output| std::borrow::Cow::Owned(output.into_owned()));
+                    return cached.render_chain_into(py, self, output);
                 }
             }
             let skip = self.export_history(py)?;
@@ -390,9 +387,7 @@ impl Context {
                 if !native.extends_parent() {
                     self.add_blocks(&native);
                 }
-                return native
-                    .render_chain(py, self)
-                    .map(|output| std::borrow::Cow::Owned(output.into_owned()));
+                return native.render_chain_into(py, self, output);
             }
         }
         // An unsupported parent requires Django's renderer. Export the native
@@ -400,7 +395,7 @@ impl Context {
         let blocks = self.export_blocks(py)?;
         let history = self.export_history(py)?;
         let root = self.root_template.as_ref().unwrap_or(&current);
-        let output = py
+        let rendered = py
             .import("django_rusty_templates.inheritance")?
             .getattr("render_fallback_parent")?
             .call1((
@@ -409,8 +404,7 @@ impl Context {
                 self.django_context(py)?,
                 Py::new(py, root.as_ref().clone())?,
                 history,
-            ))?
-            .extract()?;
-        Ok(std::borrow::Cow::Owned(output))
+            ))?;
+        Ok(output.push_python(&rendered, false)?)
     }
 }

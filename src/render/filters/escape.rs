@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 
-use html_escape::encode_quoted_attribute_to_string;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
@@ -17,7 +16,9 @@ use crate::filters::{
     EscapeFilter, EscapejsFilter, ForceEscapeFilter, JsonScriptFilter, SafeFilter,
 };
 use crate::render::ResolveResult;
-use crate::render::types::{AsBorrowedContent, Content, ContentString, Context, append_escaped};
+use crate::render::types::{
+    AsBorrowedContent, Content, ContentString, Context, append_escaped, escape_cow,
+};
 use dtl_lexer::types::TemplateString;
 
 impl ResolveFilter for EscapeFilter {
@@ -32,11 +33,7 @@ impl ResolveFilter for EscapeFilter {
             match variable {
                 Some(content) => match content {
                     Content::String(ContentString::HtmlSafe(content)) => content,
-                    Content::String(content) => {
-                        let mut encoded = String::new();
-                        encode_quoted_attribute_to_string(content.as_raw(), &mut encoded);
-                        Cow::Owned(encoded)
-                    }
+                    Content::String(content) => escape_cow(content.into_raw()),
                     Content::Int(n) => Cow::Owned(n.to_string()),
                     Content::Float(n) => Cow::Owned(python_float_str(n)),
                     // `escape` is a `stringfilter`: `conditional_escape` sees
@@ -65,31 +62,51 @@ impl ResolveFilter for EscapeFilter {
 
 /// Hex encode characters for use in JavaScript strings.
 fn escapejs(value: &str, escape_c1: bool) -> String {
-    let mut result = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '\\' => result.push_str(r"\u005C"),
-            '\'' => result.push_str(r"\u0027"),
-            '"' => result.push_str(r"\u0022"),
-            '>' => result.push_str(r"\u003E"),
-            '<' => result.push_str(r"\u003C"),
-            '&' => result.push_str(r"\u0026"),
-            '=' => result.push_str(r"\u003D"),
-            '-' => result.push_str(r"\u002D"),
-            ';' => result.push_str(r"\u003B"),
-            '`' => result.push_str(r"\u0060"),
-            // Line separator
-            '\u{2028}' => result.push_str(r"\u2028"),
-            // Paragraph Separator
-            '\u{2029}' => result.push_str(r"\u2029"),
-            // c as u32 is safe because all chars are valid u32
-            // See https://doc.rust-lang.org/std/primitive.char.html#method.from_u32
-            c if matches!(c, '\0'..='\x1f') || (escape_c1 && matches!(c, '\u{7f}'..='\u{9f}')) => {
-                result.push_str(&format!(r"\u{:04X}", c as u32));
-            }
-            c => result.push(c),
+    let mut result = String::with_capacity(value.len() + value.len() / 8);
+    let mut copied = 0;
+    // Every escaped character is ASCII or starts with one of two bytes:
+    // U+0080 to U+009F with 0xC2, U+2028 and U+2029 with 0xE2.
+    for (index, &byte) in value.as_bytes().iter().enumerate() {
+        let candidate = matches!(
+            byte,
+            0..=0x1f
+                | b'\\'
+                | b'\''
+                | b'"'
+                | b'>'
+                | b'<'
+                | b'&'
+                | b'='
+                | b'-'
+                | b';'
+                | b'`'
+                | 0x7f
+                | 0xc2
+                | 0xe2
+        );
+        if !candidate {
+            continue;
         }
+        let Some(ch) = value[index..].chars().next() else {
+            break;
+        };
+        let escaped = match ch {
+            '\u{7f}'..='\u{9f}' => escape_c1,
+            ch => ch.is_ascii() || matches!(ch, '\u{2028}' | '\u{2029}'),
+        };
+        if !escaped {
+            continue;
+        }
+        result.push_str(&value[copied..index]);
+        result.push_str(r"\u");
+        for shift in [12, 8, 4, 0] {
+            let digit = (ch as u32 >> shift) & 0xf;
+            result
+                .push(char::from_digit(digit, 16).map_or('0', |digit| digit.to_ascii_uppercase()));
+        }
+        copied = index + ch.len_utf8();
     }
+    result.push_str(&value[copied..]);
     result
 }
 

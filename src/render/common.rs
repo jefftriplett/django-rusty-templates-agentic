@@ -708,10 +708,20 @@ impl Render for TokenTree {
         py: Python<'_>,
         template: TemplateString<'_>,
         context: &mut Context,
-        output: &mut String,
+        output: &mut super::output::Output,
     ) -> super::RenderIntoResult {
         match self {
-            Self::Text(text) => output.push_str(template.content(text.at)),
+            Self::Text(text) => {
+                let text = template.content(text.at);
+                let cached = context
+                    .current_template
+                    .as_ref()
+                    .and_then(|current| current.static_text(py, template, text));
+                match cached {
+                    Some(string) => output.push_piece(string),
+                    None => output.push_str(text),
+                }
+            }
             Self::Tag(tag) => {
                 if context.deferring_live() && tag.observes_context() {
                     context.require_live(py)?;

@@ -85,12 +85,14 @@ impl ResolveFilter for CapfirstFilter {
         let content = match variable {
             Some(content) => {
                 let content_string = content.resolve_string(context)?;
-                let mut chars = content_string.as_raw().chars();
-                let first_char = match chars.next() {
-                    Some(c) => c.to_uppercase(),
-                    None => return Ok(Some("".as_content())),
+                let text = content_string.as_raw();
+                let mut chars = text.chars();
+                let Some(first) = chars.next() else {
+                    return Ok(Some("".as_content()));
                 };
-                let string: String = first_char.chain(chars).collect();
+                let mut string = String::with_capacity(text.len() + 4);
+                string.extend(first.to_uppercase());
+                string.push_str(chars.as_str());
                 content_string.map_content(|_| Cow::Owned(string))
             }
             None => "".as_content(),
