@@ -2,16 +2,18 @@ use crate::gc::{Gc, GcOnceLock, Trace};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
+use pyo3::sync::{MutexExt, PyOnceLock};
 use pyo3::types::PyDict;
 use pyo3::{PyTraverseError, PyVisit};
 use sugar_path::SugarPath;
 
 use crate::template::django_rusty_templates::{Engine, Template, TemplateDoesNotExist};
 
-static APPS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static GET_APP_TEMPLATE_DIRS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static APP_DIRS: Mutex<Option<AppDirs>> = Mutex::new(None);
 
 fn decode_template(py: Python<'_>, bytes: Vec<u8>, charset: &str) -> PyResult<String> {
     // Keep the common case in Rust. Let Python handle other codecs and
@@ -52,40 +54,88 @@ fn abspath(path: &Path) -> Option<PathBuf> {
 }
 
 fn safe_join(directory: &Path, template_name: &str) -> Option<PathBuf> {
-    let final_path = abspath(&directory.join(template_name))?;
-    let directory = abspath(directory)?;
-    if final_path.starts_with(directory) {
-        Some(final_path)
-    } else {
-        None
-    }
+    join_within(&abspath(directory)?, template_name)
 }
 
-fn get_app_template_dir(path: Bound<'_, PyAny>, dirname: &str) -> PyResult<Option<PathBuf>> {
-    if path.is_truthy()? {
-        let path_buf: PathBuf = path.extract()?;
-        let template_path = path_buf.join(dirname);
-        if template_path.is_dir() {
-            return Ok(Some(template_path));
-        }
-    }
-    Ok(None)
+/// `safe_join` for a directory `abspath` has already returned.
+fn join_within(directory: &Path, template_name: &str) -> Option<PathBuf> {
+    let path = abspath(&directory.join(template_name))?;
+    path.starts_with(directory).then_some(path)
 }
 
-pub fn get_app_template_dirs(py: Python<'_>, dirname: &str) -> Result<Vec<PathBuf>, PyErr> {
-    let apps = APPS.import(py, "django.apps", "apps")?;
-    let app_configs = apps.call_method0("get_app_configs")?;
-
-    let mut template_dirs = Vec::new();
-    for app_config_result in app_configs.try_iter()? {
-        let path = app_config_result?.getattr("path")?;
-        if let Some(template_path) = get_app_template_dir(path, dirname)? {
-            template_dirs.push(template_path);
-        }
-    }
-
-    Ok(template_dirs)
+/// Django's memoized tuple of app template directories. Django clears it when
+/// `INSTALLED_APPS` changes.
+pub fn get_app_template_dirs(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    GET_APP_TEMPLATE_DIRS
+        .import(py, "django.template.utils", "get_app_template_dirs")?
+        .call1(("templates",))
 }
+
+/// The absolute paths in one tuple from [`get_app_template_dirs`].
+struct AppDirs {
+    source: Py<PyAny>,
+    paths: Arc<[PathBuf]>,
+}
+
+/// The app template directories as absolute paths, converted once for each
+/// tuple Django returns.
+fn app_template_paths(py: Python<'_>) -> PyResult<Arc<[PathBuf]>> {
+    let source = get_app_template_dirs(py)?;
+    if let Some(cached) = &*APP_DIRS
+        .lock_py_attached(py)
+        .expect("Mutex should not be poisoned")
+        && cached.source.bind(py).is(&source)
+    {
+        return Ok(Arc::clone(&cached.paths));
+    }
+    let directories = source
+        .try_iter()?
+        .map(|directory| directory?.extract())
+        .collect::<PyResult<Vec<PathBuf>>>()?;
+    let paths: Arc<[PathBuf]> = directories
+        .iter()
+        .filter_map(|directory| abspath(directory))
+        .collect();
+    // A relative directory follows the current directory, so look again next time.
+    if directories.iter().all(|directory| directory.is_absolute()) {
+        let previous = APP_DIRS
+            .lock_py_attached(py)
+            .expect("Mutex should not be poisoned")
+            .replace(AppDirs {
+                source: source.unbind(),
+                paths: Arc::clone(&paths),
+            });
+        // Released after the lock, because finalizers may run Python code.
+        drop(previous);
+    }
+    Ok(paths)
+}
+
+/// Read the first of `paths` that exists.
+fn read_first(
+    py: Python<'_>,
+    paths: impl Iterator<Item = PathBuf>,
+    engine: &Engine,
+) -> Result<PyResult<Lookup>, LoaderError> {
+    let mut tried = Vec::new();
+    for path in paths {
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                tried.push((
+                    path.display().to_string(),
+                    "Source does not exist".to_string(),
+                ));
+                continue;
+            }
+            Err(error) => return Ok(Err(error.into())),
+        };
+        return Ok(decode_template(py, bytes, &engine.file_charset)
+            .map(|contents| Lookup::source(normalize_newlines(contents), path)));
+    }
+    Err(LoaderError { tried })
+}
+
 #[derive(Debug)]
 pub struct FileSystemLoader {
     pub dirs: Vec<PathBuf>,
@@ -113,7 +163,6 @@ impl FileSystemLoader {
         template_name: &str,
         engine: &Engine,
     ) -> Result<PyResult<Lookup>, LoaderError> {
-        let mut tried = Vec::new();
         let dirs: Cow<'_, [PathBuf]> = if self.uses_engine_dirs {
             match engine.dirs(py) {
                 Ok(dirs) => Cow::Owned(dirs),
@@ -122,25 +171,10 @@ impl FileSystemLoader {
         } else {
             Cow::Borrowed(&self.dirs)
         };
-        for template_dir in dirs.iter() {
-            let Some(path) = safe_join(template_dir, template_name) else {
-                continue;
-            };
-            let bytes = match std::fs::read(&path) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    tried.push((
-                        path.display().to_string(),
-                        "Source does not exist".to_string(),
-                    ));
-                    continue;
-                }
-                Err(error) => return Ok(Err(error.into())),
-            };
-            return Ok(decode_template(py, bytes, &engine.file_charset)
-                .map(|contents| Lookup::source(normalize_newlines(contents), path)));
-        }
-        Err(LoaderError { tried })
+        let paths = dirs
+            .iter()
+            .filter_map(|directory| safe_join(directory, template_name));
+        read_first(py, paths, engine)
     }
 }
 #[derive(Debug)]
@@ -152,12 +186,14 @@ impl AppDirsLoader {
         template_name: &str,
         engine: &Engine,
     ) -> Result<PyResult<Lookup>, LoaderError> {
-        let dirs = match get_app_template_dirs(py, "templates") {
+        let dirs = match app_template_paths(py) {
             Ok(dirs) => dirs,
-            Err(e) => return Ok(Err(e)),
+            Err(error) => return Ok(Err(error)),
         };
-        let filesystem_loader = FileSystemLoader::new(dirs);
-        filesystem_loader.find_template(py, template_name, engine)
+        let paths = dirs
+            .iter()
+            .filter_map(|directory| join_within(directory, template_name));
+        read_first(py, paths, engine)
     }
 }
 /// The Python `get_template_cache` dict, kept in step with the native cache.
@@ -525,7 +561,6 @@ impl Lookup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pyo3::{BoundObject, IntoPyObjectExt};
 
     /// Find and compile a template the way the engine does, so the loaders
     /// can be tested on their own.
@@ -928,68 +963,6 @@ mod tests {
     }
 
     #[test]
-    fn test_get_app_template_dir_special_cases() {
-        Python::initialize();
-
-        Python::attach(|py| {
-            // Test with None path
-            let none_path = py.None().into_bound(py);
-            let result = get_app_template_dir(none_path, "templates");
-            assert!(result.is_ok());
-            assert_eq!(result.unwrap(), None);
-
-            // Test with invalid type (integer)
-            let invalid = 42.into_bound_py_any(py).unwrap();
-            let result = get_app_template_dir(invalid, "templates");
-            assert!(result.is_err());
-        });
-    }
-
-    #[test]
-    fn test_get_app_template_dir_with_str() {
-        Python::initialize();
-
-        Python::attach(|py| {
-            // Test with Python string for current directory (nonexistent template)
-            let current_dir = ".".into_bound_py_any(py).unwrap();
-            let result = get_app_template_dir(current_dir, "nonexistent");
-            assert!(result.is_ok());
-            assert_eq!(result.unwrap(), None);
-
-            // Test with Python string for the "tests" directory
-            let tests_dir = "tests".into_bound_py_any(py).unwrap();
-            let result = get_app_template_dir(tests_dir, "templates");
-            assert!(result.is_ok());
-            let expected_path = PathBuf::from("tests").join("templates");
-            assert_eq!(result.unwrap(), Some(expected_path));
-        });
-    }
-
-    #[test]
-    fn test_get_app_template_dir_with_pathlib() {
-        Python::initialize();
-
-        Python::attach(|py| {
-            // Import pathlib.Path
-            let path_module = py.import("pathlib").unwrap();
-            let path_cls = path_module.getattr("Path").unwrap();
-
-            // Test with pathlib.Path for current directory (nonexistent template)
-            let path_obj = path_cls.call1((".",)).unwrap().into_bound();
-            let result = get_app_template_dir(path_obj, "nonexistent");
-            assert!(result.is_ok());
-            assert_eq!(result.unwrap(), None);
-
-            // Test with pathlib.Path for the "tests" directory
-            let path_obj = path_cls.call1(("tests",)).unwrap().into_bound();
-            let result = get_app_template_dir(path_obj, "templates");
-            assert!(result.is_ok());
-            let expected_path = PathBuf::from("tests").join("templates");
-            assert_eq!(result.unwrap(), Some(expected_path));
-        });
-    }
-
-    #[test]
     fn test_get_app_template_dirs() {
         Python::initialize();
 
@@ -997,7 +970,7 @@ mod tests {
             // Setup Django
             setup_django(py);
 
-            let dirs = get_app_template_dirs(py, "templates").unwrap();
+            let dirs = app_template_paths(py).unwrap();
             assert_eq!(dirs.len(), 2);
 
             let mut expected = std::env::current_dir().unwrap();
