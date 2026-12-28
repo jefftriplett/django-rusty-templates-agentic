@@ -2363,7 +2363,7 @@ impl<'t, 'py> ContentString<'t> {
     pub fn content(self) -> Cow<'t, str> {
         match self {
             Self::String(content) | Self::HtmlSafe(content) => content,
-            Self::HtmlUnsafe(content) => Cow::Owned(encode_quoted_attribute(&content).into_owned()),
+            Self::HtmlUnsafe(content) => escape_cow(content),
         }
     }
 
@@ -2453,31 +2453,70 @@ fn render_value_in_context<'t>(value: ContentString<'t>, context: &Context) -> C
     match value {
         ContentString::String(content) | ContentString::HtmlSafe(content) => content,
         ContentString::HtmlUnsafe(content) => match context.autoescape {
-            true => Cow::Owned(encode_quoted_attribute(&content).into_owned()),
+            true => escape_cow(content),
             false => Cow::Owned(content.into()),
         },
     }
 }
 
-/// Skip the escape writer for plain text: its per-byte bookkeeping is more
-/// expensive than scanning once and appending the unchanged slice in bulk.
-pub(crate) fn append_escaped(text: &str, output: &mut String) {
-    // The library's append writer regresses large values on some platforms.
-    // Its Cow encoder still borrows unchanged text, and borrowing the Python
-    // input avoids the source copy even when an escaped fragment is required.
-    if text.len() >= 1024 {
-        output.push_str(&encode_quoted_attribute(text));
-        return;
+/// The first byte HTML escaping replaces. Whole blocks are tested without an
+/// early exit, which compiles to vector instructions.
+fn find_escape(bytes: &[u8]) -> Option<usize> {
+    const BLOCK: usize = 16;
+    let is_escaped = |byte: u8| matches!(byte, b'&' | b'<' | b'>' | b'"' | b'\'');
+    let (blocks, rest) = bytes.as_chunks::<BLOCK>();
+    let clean = blocks
+        .iter()
+        .take_while(|block| {
+            block.iter().fold(0_u8, |found, &byte| {
+                found
+                    | u8::from(byte == b'&')
+                    | u8::from(byte == b'<')
+                    | u8::from(byte == b'>')
+                    | u8::from(byte == b'"')
+                    | u8::from(byte == b'\'')
+            }) == 0
+        })
+        .count();
+    let start = clean * BLOCK;
+    let tail = blocks.get(clean).map_or(rest, |block| block);
+    tail.iter()
+        .position(|&byte| is_escaped(byte))
+        .map(|index| start + index)
+}
+
+/// `text` escaped, reusing it when nothing needs escaping.
+pub(crate) fn escape_cow(text: Cow<'_, str>) -> Cow<'_, str> {
+    if find_escape(text.as_bytes()).is_none() {
+        return text;
     }
-    match text
-        .bytes()
-        .position(|byte| matches!(byte, b'&' | b'<' | b'>' | b'"' | b'\''))
-    {
-        Some(first) => {
-            output.push_str(&text[..first]);
-            encode_quoted_attribute_to_string(&text[first..], output);
-        }
-        None => output.push_str(text),
+    let mut output = String::with_capacity(text.len() + text.len() / 8);
+    append_escaped(&text, &mut output);
+    Cow::Owned(output)
+}
+
+/// Copies plain text whole, and uses the escape writer only from the first
+/// character that needs it: its per-byte bookkeeping is slower than a scan.
+pub(crate) fn append_escaped(text: &str, output: &mut String) {
+    let bytes = text.as_bytes();
+    let first = if bytes.len() < 16 {
+        bytes
+            .iter()
+            .position(|byte| matches!(byte, b'&' | b'<' | b'>' | b'"' | b'\''))
+    } else {
+        find_escape(bytes)
+    };
+    let Some(first) = first else {
+        output.push_str(text);
+        return;
+    };
+    let (plain, rest) = text.split_at(first);
+    output.push_str(plain);
+    // The library's append writer is slow for large values on some platforms.
+    if rest.len() >= 1024 {
+        output.push_str(&encode_quoted_attribute(rest));
+    } else {
+        encode_quoted_attribute_to_string(rest, output);
     }
 }
 
@@ -2530,7 +2569,11 @@ pub fn render_int(number: &BigInt, context: &Context) -> PyResult<String> {
 }
 
 impl<'t, 'py> Content<'t, 'py> {
-    pub fn render_into(self, context: &Context, output: &mut String) -> PyResult<()> {
+    pub fn render_into(
+        self,
+        context: &Context,
+        output: &mut super::output::Output,
+    ) -> PyResult<()> {
         match self {
             Self::Py(content) => {
                 let py = content.py();
@@ -2544,13 +2587,13 @@ impl<'t, 'py> Content<'t, 'py> {
                         } else {
                             context.autoescape
                         };
-                    return append_python_string(&content, autoescape, output);
+                    return output.push_python(&content, autoescape);
                 }
                 if context.format_values
                     && let Some(number) = localize_number(&content, context.use_l10n, context)?
                 {
                     if context.autoescape {
-                        append_escaped(&number, output);
+                        output.push_escaped(&number);
                     } else {
                         output.push_str(&number);
                     }
@@ -2565,7 +2608,7 @@ impl<'t, 'py> Content<'t, 'py> {
                     )?
                 {
                     if context.autoescape {
-                        append_escaped(&formatted, output);
+                        output.push_escaped(&formatted);
                     } else {
                         output.push_str(&formatted);
                     }
@@ -2596,10 +2639,10 @@ impl<'t, 'py> Content<'t, 'py> {
                             .import(py, "django.template.base", "render_value_in_context")?
                             .call1((content, context.value_formatting_context(py)?))?
                     };
-                    return append_python_string(&rendered, false, output);
+                    return output.push_python(&rendered, false);
                 }
                 if !context.autoescape {
-                    return append_python_string(&content.str()?.into_any(), false, output);
+                    return output.push_python(&content.str()?.into_any(), false);
                 }
                 let value = if content.is_instance_of::<PyString>() {
                     content
@@ -2608,7 +2651,7 @@ impl<'t, 'py> Content<'t, 'py> {
                     // `str()` nearly always gives an exact `str`, which has
                     // no `__html__` to look for.
                     if text.is_exact_instance_of::<PyString>() {
-                        return append_python_string(&text, true, output);
+                        return output.push_python(&text, true);
                     }
                     text
                 };
@@ -2616,14 +2659,14 @@ impl<'t, 'py> Content<'t, 'py> {
                     .getattr(intern!(py, "__html__"))
                     .ok_or_isinstance_of::<PyAttributeError>(py)?
                 {
-                    Ok(html) => append_python_string(&html.call0()?, false, output),
-                    Err(_) => append_python_string(&value.str()?.into_any(), true, output),
+                    Ok(html) => output.push_python(&html.call0()?, false),
+                    Err(_) => output.push_python(&value.str()?.into_any(), true),
                 }
             }
             Self::String(content) => {
                 match content {
                     ContentString::HtmlUnsafe(text) if context.autoescape => {
-                        append_escaped(&text, output);
+                        output.push_escaped(&text);
                     }
                     content => output.push_str(&content.into_raw()),
                 }

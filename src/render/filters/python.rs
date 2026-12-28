@@ -106,7 +106,7 @@ impl DjangoFilter {
     }
 }
 
-fn resolve_django_argument<'t, 'py>(
+pub(super) fn resolve_django_argument<'t, 'py>(
     argument: Option<&crate::types::Argument>,
     py: Python<'py>,
     template: TemplateString<'t>,
@@ -135,7 +135,7 @@ fn filter_flag(filter: &Bound<'_, PyAny>, name: &Bound<'_, PyString>) -> bool {
 
 /// Calls a Django filter function as Django's `FilterExpression` does,
 /// honouring its `expects_localtime`, `is_safe` and `needs_autoescape` flags.
-fn call_django_filter<'t, 'py>(
+pub(super) fn call_django_filter<'t, 'py>(
     filter: &Bound<'py, PyAny>,
     variable: Option<Content<'t, 'py>>,
     argument: ResolvedArgument<'t, 'py>,

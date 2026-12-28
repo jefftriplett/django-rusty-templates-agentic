@@ -21,6 +21,7 @@ mod sequence;
 mod shared;
 mod text;
 mod truncate;
+mod wide;
 
 pub use date::DATE_FILTER;
 pub(crate) use number::{
@@ -112,6 +113,11 @@ impl ResolveFilter for FilterType {
         context: &mut Context,
     ) -> ResolveResult<'t, 'py> {
         crate::fallbacks::record("dispatch", "filter");
+        if let Some(value) = &variable
+            && let Some(result) = wide::resolve(self, value, py, template, context)?
+        {
+            return Ok(Some(result));
+        }
         match self {
             Self::AdminUrl(filter) => python::admin_url(filter, variable, py, template, context),
             Self::Add(filter) => filter.resolve(variable, py, template, context),

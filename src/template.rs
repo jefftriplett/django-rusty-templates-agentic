@@ -27,6 +27,7 @@ pub mod django_rusty_templates {
     };
     use crate::parse::{Fallback, Parser, PartialDefinition, Tag, TokenTree};
     use crate::render::RenderResult;
+    use crate::render::output::Output;
     use crate::render::types::{Context, PyContext};
     use crate::utils::PyResultMethods;
     use dtl_lexer::types::TemplateString;
@@ -1778,12 +1779,12 @@ pub mod django_rusty_templates {
         /// Render the template specified by `template_name` with the given context.
         /// For use in Django's test suite.
         #[pyo3(signature = (template_name, context=None))]
-        pub fn render_to_string(
+        pub fn render_to_string<'py>(
             &self,
-            py: Python<'_>,
-            template_name: Bound<'_, PyAny>,
-            context: Option<Bound<'_, PyAny>>,
-        ) -> PyResult<String> {
+            py: Python<'py>,
+            template_name: Bound<'py, PyAny>,
+            context: Option<Bound<'py, PyAny>>,
+        ) -> PyResult<Bound<'py, PyString>> {
             let template = if template_name.is_instance_of::<PyList>()
                 || template_name.is_instance_of::<PyTuple>()
             {
@@ -2039,6 +2040,9 @@ pub mod django_rusty_templates {
         string_inputs: OnceLock<Option<crate::render::live::StringInputs>>,
         native_blocks: OnceLock<HashMap<String, Gc<Vec<TokenTree>>>>,
         partial_data: InspectionNodes,
+        /// Long text of the template as Python strings, by its byte offset.
+        /// Plain strings refer to nothing, so the collector skips them.
+        static_texts: Mutex<HashMap<usize, Py<PyString>>>,
     }
 
     impl NodeCaches {
@@ -2050,6 +2054,7 @@ pub mod django_rusty_templates {
                 string_inputs: OnceLock::new(),
                 native_blocks: OnceLock::new(),
                 partial_data,
+                static_texts: Mutex::new(HashMap::new()),
             }
         }
     }
@@ -2383,7 +2388,7 @@ pub mod django_rusty_templates {
             &self,
             py: Python<'_>,
             context: &mut Context,
-            output: &mut String,
+            output: &mut Output,
         ) -> crate::render::RenderIntoResult {
             self.with_render_scope(py, context, |context| {
                 self.render_chain_into(py, context, output)
@@ -2394,7 +2399,7 @@ pub mod django_rusty_templates {
             owner: &Gc<Self>,
             py: Python<'_>,
             context: &mut Context,
-            output: &mut String,
+            output: &mut Output,
         ) -> crate::render::RenderIntoResult {
             owner.with_render_scope(py, context, |context| {
                 owner.render_chain_with_owner_into(py, context, output, Some(owner))
@@ -2600,31 +2605,54 @@ pub mod django_rusty_templates {
                 .map(|blocks| blocks.bind(py).clone())
         }
 
+        /// Long text of this template as a Python string, made once so that
+        /// renders don't decode it again. `None` for text that is quicker to
+        /// copy, or that belongs to another template.
+        pub(crate) fn static_text(
+            &self,
+            py: Python<'_>,
+            template: TemplateString<'_>,
+            text: &str,
+        ) -> Option<Py<PyString>> {
+            const MIN_ASCII: usize = 4096;
+            const MIN_WIDE: usize = 256;
+            if text.len() < MIN_WIDE || !std::ptr::eq(template.0, self.template.as_ref()) {
+                return None;
+            }
+            let offset = text.as_ptr() as usize - template.0.as_ptr() as usize;
+            let mut texts = self
+                .caches
+                .static_texts
+                .lock_py_attached(py)
+                .expect("static text lock is not poisoned");
+            if let Some(text) = texts.get(&offset) {
+                return Some(text.clone_ref(py));
+            }
+            if text.len() < MIN_ASCII && text.is_ascii() {
+                return None;
+            }
+            let string = PyString::new(py, text).unbind();
+            texts.insert(offset, string.clone_ref(py));
+            drop(texts);
+            Some(string)
+        }
+
+        /// `render_chain_into` for a caller that needs the text in Rust.
         pub(crate) fn render_chain(
             &self,
             py: Python<'_>,
             context: &mut Context,
         ) -> RenderResult<'_> {
-            if let Some(renderer) = &self.python_renderer {
-                renderer
-                    .bind(py)
-                    .call_method1("bind_origin", (self.origin(),))?;
-                let output: String = renderer
-                    .bind(py)
-                    .call_method1("render", (context.django_context(py)?,))?
-                    .extract()?;
-                return Ok(Cow::Owned(output));
-            }
-            let mut output = String::with_capacity(self.template.len());
+            let mut output = Output::with_capacity(self.template.len());
             self.render_chain_into(py, context, &mut output)?;
-            Ok(Cow::Owned(output))
+            Ok(Cow::Owned(output.into_string(py)?))
         }
 
         pub(crate) fn render_chain_into(
             &self,
             py: Python<'_>,
             context: &mut Context,
-            output: &mut String,
+            output: &mut Output,
         ) -> crate::render::RenderIntoResult {
             self.render_chain_with_owner_into(py, context, output, None)
         }
@@ -2633,7 +2661,7 @@ pub mod django_rusty_templates {
             &self,
             py: Python<'_>,
             context: &mut Context,
-            output: &mut String,
+            output: &mut Output,
             owner: Option<&Gc<Self>>,
         ) -> crate::render::RenderIntoResult {
             if let Some(renderer) = &self.python_renderer {
@@ -2643,7 +2671,7 @@ pub mod django_rusty_templates {
                 let rendered = renderer
                     .bind(py)
                     .call_method1("render", (context.django_context(py)?,))?;
-                crate::render::types::append_python_string(&rendered, false, output)?;
+                output.push_python(&rendered, false)?;
                 return Ok(());
             }
             // Django fallbacks already signal via Template._render. Native regions
@@ -2752,9 +2780,9 @@ pub mod django_rusty_templates {
             nodes: &[TokenTree],
             context: &mut Context,
         ) -> RenderResult<'a> {
-            let mut output = String::with_capacity(self.template.len());
+            let mut output = Output::with_capacity(self.template.len());
             self.render_body_into(py, nodes, context, &mut output)?;
-            Ok(Cow::Owned(output))
+            Ok(Cow::Owned(output.into_string(py)?))
         }
 
         pub(crate) fn render_body_into(
@@ -2762,7 +2790,7 @@ pub mod django_rusty_templates {
             py: Python<'_>,
             nodes: &[TokenTree],
             context: &mut Context,
-            output: &mut String,
+            output: &mut Output,
         ) -> crate::render::RenderIntoResult {
             self.render_body_with_owner_into(py, nodes, context, output, None)
         }
@@ -2772,7 +2800,7 @@ pub mod django_rusty_templates {
             py: Python<'_>,
             nodes: &[TokenTree],
             context: &mut Context,
-            output: &mut String,
+            output: &mut Output,
             owner: Option<&Gc<Self>>,
         ) -> crate::render::RenderIntoResult {
             let python_blocks = if self.has_inheritance() && context.formatting_context.is_some() {
@@ -2829,12 +2857,12 @@ pub mod django_rusty_templates {
             result
         }
 
-        fn render_django_context(
+        fn render_django_context<'py>(
             &self,
-            py: Python<'_>,
-            context: Bound<'_, PyAny>,
+            py: Python<'py>,
+            context: Bound<'py, PyAny>,
             instrument_render: bool,
-        ) -> PyResult<String> {
+        ) -> PyResult<Bound<'py, PyString>> {
             let mut rendering_context = Context::new(
                 HashMap::new(),
                 context.getattr("request").ok().map(Bound::unbind),
@@ -2848,10 +2876,15 @@ pub mod django_rusty_templates {
             self._render(py, &mut rendering_context)
         }
 
-        fn _render(&self, py: Python<'_>, context: &mut Context) -> PyResult<String> {
-            self.render_chain(py, context)
-                .map(Cow::into_owned)
-                .map_err(|error| self.render_error(error))
+        fn _render<'py>(
+            &self,
+            py: Python<'py>,
+            context: &mut Context,
+        ) -> PyResult<Bound<'py, PyString>> {
+            let mut output = Output::with_capacity(self.template.len());
+            self.render_chain_into(py, context, &mut output)
+                .map_err(|error| self.render_error(error))?;
+            output.into_python(py)
         }
 
         /// `_render_fragment` on a context that is already rendering.
@@ -2859,7 +2892,7 @@ pub mod django_rusty_templates {
             &self,
             py: Python<'_>,
             context: &mut Context,
-            output: &mut String,
+            output: &mut Output,
         ) -> crate::render::RenderIntoResult {
             self.render_body_into(py, &self.nodes, context, output)
                 .map_err(|error| self.render_error(error).into())
@@ -3031,19 +3064,21 @@ pub mod django_rusty_templates {
         }
 
         #[pyo3(name = "_render")]
-        fn render_inheritance(
+        fn render_inheritance<'py>(
             &self,
-            py: Python<'_>,
-            context: Bound<'_, PyAny>,
-        ) -> PyResult<String> {
+            py: Python<'py>,
+            context: Bound<'py, PyAny>,
+        ) -> PyResult<Bound<'py, PyString>> {
             if let Some(renderer) = &self.python_renderer {
                 renderer
                     .bind(py)
                     .call_method1("bind_origin", (self.origin(),))?;
-                renderer
-                    .bind(py)
-                    .call_method1("_render", (context,))?
-                    .extract()
+                let mut output = Output::default();
+                output.push_python(
+                    &renderer.bind(py).call_method1("_render", (context,))?,
+                    false,
+                )?;
+                output.into_python(py)
             } else {
                 if self.has_inheritance() {
                     if !context
@@ -3202,7 +3237,11 @@ pub mod django_rusty_templates {
 
         /// Render a variable fragment inside an already-bound Django template.
         /// Read only referenced roots, keeping formatting on the live context.
-        fn _render_fragment(&self, py: Python<'_>, context: Bound<'_, PyAny>) -> PyResult<String> {
+        fn _render_fragment<'py>(
+            &self,
+            py: Python<'py>,
+            context: Bound<'py, PyAny>,
+        ) -> PyResult<Bound<'py, PyString>> {
             self.render_django_context(py, context, false)
         }
 
@@ -3282,12 +3321,12 @@ pub mod django_rusty_templates {
             clippy::too_many_lines,
             reason = "selects a context binding strategy before the native render; split candidate"
         )]
-        pub fn py_render(
+        pub fn py_render<'py>(
             &self,
-            py: Python<'_>,
-            context: Option<Bound<'_, PyAny>>,
-            request: Option<Bound<'_, PyAny>>,
-        ) -> PyResult<String> {
+            py: Python<'py>,
+            context: Option<Bound<'py, PyAny>>,
+            request: Option<Bound<'py, PyAny>>,
+        ) -> PyResult<Bound<'py, PyString>> {
             if self.api == Api::Backend
                 && let Some(context) = &context
                 && !context.is_none()
@@ -3303,10 +3342,14 @@ pub mod django_rusty_templates {
                 renderer
                     .bind(py)
                     .call_method1("bind_origin", (self.origin(),))?;
-                return renderer
-                    .bind(py)
-                    .call_method1("render", (context, request))?
-                    .extract();
+                let mut output = Output::default();
+                output.push_python(
+                    &renderer
+                        .bind(py)
+                        .call_method1("render", (context, request))?,
+                    false,
+                )?;
+                return output.into_python(py);
             }
             let mut base_context = Vec::from([
                 ("None".to_string(), py.None()),
@@ -3327,11 +3370,12 @@ pub mod django_rusty_templates {
                 // A tag rendering another template with its context starts a
                 // new render: Django pushes a fresh render context, so the
                 // caller's block table and extends history stay out of it.
-                return self
-                    .with_render_scope(py, &mut context, |context| {
-                        self.render_chain(py, context).map(Cow::into_owned)
-                    })
-                    .map_err(|error| self.render_error(error));
+                let mut output = Output::with_capacity(self.template.len());
+                self.with_render_scope(py, &mut context, |context| {
+                    self.render_chain_into(py, context, &mut output)
+                })
+                .map_err(|error| self.render_error(error))?;
+                return output.into_python(py);
             }
             let context_class = DJANGO_CONTEXT.import(py, "django.template.context", "Context")?;
             let is_django_context = context

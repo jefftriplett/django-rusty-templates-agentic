@@ -7,6 +7,7 @@ pub mod inheritance;
 mod l10n;
 pub(crate) mod live;
 pub mod lorem;
+pub mod output;
 mod stack;
 mod stock;
 pub mod tags;
@@ -22,6 +23,7 @@ use dtl_lexer::types::TemplateString;
 
 use crate::error::{PyRenderError, join_type_error};
 use crate::parse::{Tag, TokenTree};
+use output::Output;
 use types::{Content, Context};
 
 pub type ResolveResult<'t, 'py> = Result<Option<Content<'t, 'py>>, PyRenderError>;
@@ -89,7 +91,7 @@ pub trait Render {
         py: Python<'_>,
         template: TemplateString<'_>,
         context: &mut Context,
-        output: &mut String,
+        output: &mut Output,
     ) -> RenderIntoResult {
         output.push_str(&self.render(py, template, context)?);
         Ok(())
@@ -128,7 +130,7 @@ where
         py: Python<'_>,
         template: TemplateString<'_>,
         context: &mut Context,
-        output: &mut String,
+        output: &mut Output,
     ) -> RenderIntoResult {
         if let Some(content) = self.resolve(py, template, context, ResolveFailures::Raise)? {
             content.render_into(context, output)?;
@@ -156,9 +158,9 @@ impl Render for Vec<TokenTree> {
                 result => result,
             },
             _ => {
-                let mut rendered = String::new();
+                let mut rendered = Output::default();
                 self.render_into(py, template, context, &mut rendered)?;
-                Ok(Cow::Owned(rendered))
+                Ok(Cow::Owned(rendered.into_string(py)?))
             }
         }
     }
@@ -167,7 +169,7 @@ impl Render for Vec<TokenTree> {
         py: Python<'_>,
         template: TemplateString<'_>,
         context: &mut Context,
-        output: &mut String,
+        output: &mut Output,
     ) -> RenderIntoResult {
         let mut join = JoinResults::default();
         join.render_nodes(py, template, context, output, self, 0)?;
@@ -181,7 +183,7 @@ impl JoinResults {
         py: Python<'_>,
         template: TemplateString<'_>,
         context: &mut Context,
-        output: &mut String,
+        output: &mut Output,
         nodes: &[TokenTree],
         offset: usize,
     ) -> RenderIntoResult {

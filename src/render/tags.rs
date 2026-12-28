@@ -22,6 +22,7 @@ use crate::render::dateformat::Formatter;
 use crate::render::dateformat::format_localtime;
 use crate::render::filters::{DATE_FILTER, ResolveFilter};
 use crate::render::lorem::{COMMON_WORDS, paragraphs, words};
+use crate::render::output::Output;
 use dtl_lexer::tag::lorem::LoremMethod;
 use dtl_lexer::types::{At, TemplateString};
 
@@ -50,6 +51,7 @@ static DJANGO_CONTEXT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static MARK_SAFE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static DEBUG_NODE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static MARK_BLOCK_SAFE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static STRIP_SPACES: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static CONDITIONAL_ESCAPE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static INCLUSION_VALUES: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
@@ -653,17 +655,18 @@ fn render_python_node<'py>(
 }
 
 impl Render for Tag {
+    #[expect(clippy::too_many_lines, reason = "one match arm per builtin tag")]
     fn render_into(
         &self,
         py: Python<'_>,
         template: TemplateString<'_>,
         context: &mut Context,
-        output: &mut String,
+        output: &mut Output,
     ) -> super::RenderIntoResult {
         match self {
             Self::PythonNode(node) => {
                 let value = render_python_node(py, node, context)?;
-                super::types::append_python_string(&value, false, output)?;
+                output.push_python(&value, false)?;
                 Ok(())
             }
             Self::SimpleTag(tag) => tag.render_into(py, template, context, output),
@@ -744,7 +747,71 @@ impl Render for Tag {
                     )
                 }
             }
+            Self::Extends {
+                at,
+                parent,
+                parent_token,
+                relative,
+                ..
+            } => {
+                let parent_value = if let Some(relative) = relative {
+                    PyString::new(py, relative).into_any()
+                } else {
+                    parent
+                        .resolve(py, template, context, ResolveFailures::Raise)?
+                        .map_or_else(|| PyString::new(py, "").into_any(), |value| value.to_py(py))
+                };
+                context
+                    .render_parent_into(
+                        py,
+                        parent_value,
+                        parent_token,
+                        !matches!(parent, TagElement::Text(_)),
+                        output,
+                    )
+                    .map_err(|error| match error {
+                        PyRenderError::PyErr(error) => {
+                            error.annotate(py, *at, "here", template).into()
+                        }
+                        error => error,
+                    })
+            }
             Self::Verbatim(nodes) => nodes.render_into(py, template, context, output),
+            Self::FilterBlock { filters, nodes } => {
+                let mut body = Output::default();
+                nodes.render_into(py, template, context, &mut body)?;
+                let safe = MARK_BLOCK_SAFE
+                    .import(py, "django.utils.safestring", "mark_safe")?
+                    .call1((body.into_python(py)?,))?;
+                let mut value = Some(Content::Py(safe));
+                for filter in filters {
+                    value = filter.resolve(value, py, template, context)?;
+                }
+                // Django returns the filtered value as the node's output, so
+                // one that isn't a string fails when the nodes are joined.
+                if let Some(value) = value {
+                    let value = value.to_py(py);
+                    if !value.is_instance_of::<PyString>() {
+                        return Err(PyRenderError::InvalidTagResult(value.unbind()));
+                    }
+                    output.push_python(&value.str()?.into_any(), false)?;
+                }
+                Ok(())
+            }
+            Self::Spaceless(nodes) => {
+                let mut body = Output::default();
+                nodes.render_into(py, template, context, &mut body)?;
+                if body.has_pieces() {
+                    let stripped = body.into_python(py)?.call_method0(intern!(py, "strip"))?;
+                    let stripped = STRIP_SPACES
+                        .import(py, "django.utils.html", "strip_spaces_between_tags")?
+                        .call1((stripped,))?;
+                    output.push_python(&stripped, false)?;
+                } else {
+                    output.push_str(&spaceless(&body.into_string(py)?));
+                }
+                Ok(())
+            }
             _ => {
                 output.push_str(&self.render(py, template, context)?);
                 Ok(())
@@ -812,9 +879,9 @@ impl Render for Tag {
                     .filter(|_| !context.inheritance_blocks.contains_key(name))
                 {
                     let own = blocks.bind(py).get_item(name)?;
-                    let mut output = String::new();
+                    let mut output = Output::default();
                     context.render_django_block_into(py, &own, name, &mut output)?;
-                    Cow::Owned(output)
+                    Cow::Owned(output.into_string(py)?)
                 } else {
                     let owner = context
                         .current_template
@@ -831,33 +898,10 @@ impl Render for Tag {
                     )?
                 }
             }
-            Self::Extends {
-                at,
-                parent,
-                parent_token,
-                relative,
-                ..
-            } => {
-                let parent_value = if let Some(relative) = relative {
-                    PyString::new(py, relative).into_any()
-                } else {
-                    parent
-                        .resolve(py, template, context, ResolveFailures::Raise)?
-                        .map_or_else(|| PyString::new(py, "").into_any(), |value| value.to_py(py))
-                };
-                context
-                    .render_parent(
-                        py,
-                        parent_value,
-                        parent_token,
-                        !matches!(parent, TagElement::Text(_)),
-                    )
-                    .map_err(|error| match error {
-                        PyRenderError::PyErr(error) => {
-                            error.annotate(py, *at, "here", template).into()
-                        }
-                        error => error,
-                    })?
+            Self::Extends { .. } => {
+                let mut output = Output::default();
+                self.render_into(py, template, context, &mut output)?;
+                Cow::Owned(output.into_string(py)?)
             }
             Self::Regroup(group) => {
                 let results = PyList::empty(py);
@@ -984,36 +1028,10 @@ impl Render for Tag {
                 context.reset_cycle(py, *id)?;
                 Cow::Borrowed("")
             }
-            Self::With { .. } => {
-                let mut output = String::new();
+            Self::With { .. } | Self::FilterBlock { .. } | Self::Spaceless(_) => {
+                let mut output = Output::default();
                 self.render_into(py, template, context, &mut output)?;
-                Cow::Owned(output)
-            }
-            Self::FilterBlock { filters, nodes } => {
-                let output = nodes.render(py, template, context)?;
-                let safe = MARK_BLOCK_SAFE
-                    .import(py, "django.utils.safestring", "mark_safe")?
-                    .call1((output.as_ref(),))?;
-                let mut value = Some(Content::Py(safe));
-                for filter in filters {
-                    value = filter.resolve(value, py, template, context)?;
-                }
-                // Django returns the filtered value as the node's output, so
-                // one that isn't a string fails when the nodes are joined.
-                match value {
-                    Some(value) => {
-                        let value = value.to_py(py);
-                        if !value.is_instance_of::<PyString>() {
-                            return Err(PyRenderError::InvalidTagResult(value.unbind()));
-                        }
-                        Cow::Owned(value.str()?.extract::<String>()?)
-                    }
-                    None => Cow::Borrowed(""),
-                }
-            }
-            Self::Spaceless(nodes) => {
-                let output = nodes.render(py, template, context)?;
-                Cow::Owned(spaceless(&output))
+                Cow::Owned(output.into_string(py)?)
             }
             Self::Verbatim(nodes) => nodes.render(py, template, context)?,
             Self::Debug => {
@@ -1134,7 +1152,7 @@ impl For {
         py: Python<'_>,
         template: TemplateString<'_>,
         context: &mut Context,
-        rendered: &mut String,
+        rendered: &mut Output,
     ) -> super::RenderIntoResult {
         // Stop at the first error, as `list()` does: an iterator can keep
         // raising forever.
@@ -1167,7 +1185,7 @@ impl For {
         py: Python<'_>,
         template: TemplateString<'_>,
         context: &mut Context,
-        rendered: &mut String,
+        rendered: &mut Output,
         join: &mut super::JoinResults,
         index: usize,
     ) -> super::RenderIntoResult {
@@ -1189,7 +1207,7 @@ impl For {
         py: Python<'_>,
         template: TemplateString<'_>,
         context: &mut Context,
-        rendered: &mut String,
+        rendered: &mut Output,
         list: Vec<Bound<'_, PyAny>>,
     ) -> super::RenderIntoResult {
         let mut join = super::JoinResults::default();
@@ -1230,7 +1248,7 @@ impl For {
         py: Python<'_>,
         template: TemplateString<'_>,
         context: &mut Context,
-        rendered: &mut String,
+        rendered: &mut Output,
     ) -> super::RenderIntoResult {
         if string.is_empty() {
             return self.empty.render_into(py, template, context, rendered);
@@ -1282,9 +1300,9 @@ impl Render for For {
         template: TemplateString<'t>,
         context: &mut Context,
     ) -> RenderResult<'t> {
-        let mut output = String::new();
+        let mut output = Output::default();
         self.render_into(py, template, context, &mut output)?;
-        Ok(Cow::Owned(output))
+        Ok(Cow::Owned(output.into_string(py)?))
     }
 
     fn render_into(
@@ -1292,7 +1310,7 @@ impl Render for For {
         py: Python<'_>,
         template: TemplateString<'_>,
         context: &mut Context,
-        output: &mut String,
+        output: &mut Output,
     ) -> super::RenderIntoResult {
         if self.callback_free
             && context.formatting_context.is_some()
@@ -1322,7 +1340,7 @@ impl For {
         py: Python<'_>,
         template: TemplateString<'_>,
         context: &mut Context,
-        output: &mut String,
+        output: &mut Output,
     ) -> super::RenderIntoResult {
         let Some(iterable) = self.iterable.iterable.resolve(
             py,
@@ -1366,9 +1384,9 @@ impl<'t, 'py> IncludeTemplate<'py> {
     ) -> RenderResult<'t> {
         match self {
             Self::Template(template) => {
-                let mut output = String::with_capacity(template.template.len());
+                let mut output = Output::with_capacity(template.template.len());
                 Template::render_shared_into(template, py, context, &mut output)?;
-                Ok(Cow::Owned(output))
+                Ok(Cow::Owned(output.into_string(py)?))
             }
             Self::Callable(callable) => {
                 let py_context = build_pycontext(py, context)?;
@@ -1388,7 +1406,7 @@ impl<'t, 'py> IncludeTemplate<'py> {
         context: &mut Context,
         at: At,
         template: TemplateString<'t>,
-        output: &mut String,
+        output: &mut Output,
     ) -> super::RenderIntoResult {
         match self {
             Self::Template(template) => Template::render_shared_into(template, py, context, output),
@@ -1687,7 +1705,7 @@ impl Render for Include {
         py: Python<'_>,
         template: TemplateString<'_>,
         context: &mut Context,
-        output: &mut String,
+        output: &mut Output,
     ) -> super::RenderIntoResult {
         let template_name = self.resolve_template_name(py, template, context)?;
         let include = self.get_template(template_name, py, template, context)?;
@@ -1883,23 +1901,17 @@ fn store_target_var_into(
     context: &mut Context,
     content: Bound<'_, PyAny>,
     target_var: Option<&String>,
-    rendered: &mut String,
+    rendered: &mut Output,
 ) -> super::RenderIntoResult {
     match target_var {
         None => {
             // `conditional_escape` of a plain `str` is `html.escape`, and of a
             // `SafeString` its own text: both are done here without a call.
             if content.is_exact_instance_of::<PyString>() {
-                return Ok(super::types::append_python_string(
-                    &content,
-                    context.autoescape,
-                    rendered,
-                )?);
+                return Ok(rendered.push_python(&content, context.autoescape)?);
             }
             if crate::render::filters::is_exact_safe_string(&content)? {
-                return Ok(super::types::append_python_string(
-                    &content, false, rendered,
-                )?);
+                return Ok(rendered.push_python(&content, false)?);
             }
             let output = if context.autoescape {
                 CONDITIONAL_ESCAPE
@@ -1911,7 +1923,7 @@ fn store_target_var_into(
             if output.is_instance_of::<PyString>() {
                 // Joining uses the underlying Unicode contents even when a
                 // string subclass overrides __str__.
-                super::types::append_python_string(&output, false, rendered)?;
+                rendered.push_python(&output, false)?;
             } else {
                 return Err(PyRenderError::InvalidTagResult(output.unbind()));
             }
@@ -2227,7 +2239,7 @@ impl Render for InclusionTag {
         py: Python<'_>,
         template: TemplateString<'_>,
         context: &mut Context,
-        output: &mut String,
+        output: &mut Output,
     ) -> super::RenderIntoResult {
         self.render_child(
             py,
@@ -2236,7 +2248,7 @@ impl Render for InclusionTag {
             output,
             |loaded, child, output| loaded.render_into(py, child, output),
             |value, output| {
-                super::types::append_python_string(&value, false, output)?;
+                output.push_python(&value, false)?;
                 Ok(())
             },
         )
@@ -2250,9 +2262,9 @@ impl Render for SimpleTag {
         template: TemplateString<'t>,
         context: &mut Context,
     ) -> RenderResult<'t> {
-        let mut output = String::new();
+        let mut output = Output::default();
         self.render_into(py, template, context, &mut output)?;
-        Ok(Cow::Owned(output))
+        Ok(Cow::Owned(output.into_string(py)?))
     }
 
     fn render_into(
@@ -2260,7 +2272,7 @@ impl Render for SimpleTag {
         py: Python<'_>,
         template: TemplateString<'_>,
         context: &mut Context,
-        output: &mut String,
+        output: &mut Output,
     ) -> super::RenderIntoResult {
         let mut args = build_args(py, template, context, &self.args)?;
         let kwargs = build_kwargs(py, template, context, &self.kwargs)?;
@@ -2289,9 +2301,9 @@ impl Render for SimpleBlockTag {
         template: TemplateString<'t>,
         context: &mut Context,
     ) -> RenderResult<'t> {
-        let mut output = String::new();
+        let mut output = Output::default();
         self.render_into(py, template, context, &mut output)?;
-        Ok(Cow::Owned(output))
+        Ok(Cow::Owned(output.into_string(py)?))
     }
 
     fn render_into(
@@ -2299,15 +2311,16 @@ impl Render for SimpleBlockTag {
         py: Python<'_>,
         template: TemplateString<'_>,
         context: &mut Context,
-        output: &mut String,
+        output: &mut Output,
     ) -> super::RenderIntoResult {
         let mut args = build_args(py, template, context, &self.args)?;
         let kwargs = build_kwargs(py, template, context, &self.kwargs)?;
 
-        let content = self.nodes.render(py, template, context)?;
+        let mut body = Output::default();
+        self.nodes.render_into(py, template, context, &mut body)?;
         let content = MARK_SAFE
             .import(py, "django.utils.safestring", "mark_safe")?
-            .call1((&*content,))?;
+            .call1((body.into_python(py)?,))?;
         args.push_front(content);
 
         let content = if self.takes_context {
