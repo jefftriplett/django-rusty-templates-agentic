@@ -95,6 +95,16 @@ TEMPLATES = [
 ]
 ```
 
+### Forms
+
+Django renders `{{ form }}` and widgets with its [form renderer](https://docs.djangoproject.com/en/5.2/ref/forms/renderers/), which has its own Django template engine. Forms therefore keep using Django's engine, even on a page Rusty renders, until you change the `FORM_RENDERER` setting:
+
+```python
+FORM_RENDERER = "django_rusty_templates.forms.RustyRenderer"
+```
+
+It finds the same templates as Django's default renderer: Django's own form templates, then each app's `templates` directory. If your project sets `FORM_RENDERER` to Django's `TemplatesSetting`, forms already use the backend in `TEMPLATES` and need no change.
+
 ### What is ported
 
 **Ported to Rust:**
