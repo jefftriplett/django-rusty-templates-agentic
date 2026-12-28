@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Long text in languages other than English no longer renders slower than with Django. Escaping 4,000 characters of Chinese drops from 15.6 to 3.1 µs, against 5.1 µs with Django. ([#537](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/537), [#538](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/538))
+
+Strings with a lone surrogate, such as a badly encoded file name, now render as they do with Django instead of raising `UnicodeEncodeError`. PyPy and GraalPy still raise it. ([#538](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/538))
+
 ## 2026.12.3
 
 Forms can render with Rusty by setting `FORM_RENDERER = "django_rusty_templates.forms.RustyRenderer"`, about three times as fast as Django's default renderer for an 8-field form. ([#528](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/528))
