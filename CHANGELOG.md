@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2026.12.3
+
 Forms can render with Rusty by setting `FORM_RENDERER = "django_rusty_templates.forms.RustyRenderer"`, about three times as fast as Django's default renderer for an 8-field form. ([#528](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/528))
 
 The first load of a template from an app is faster, by about 2.5 times in a project with 50 or more apps. ([#527](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/527))
