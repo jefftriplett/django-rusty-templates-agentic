@@ -2,7 +2,7 @@
 
 Each JSON file here is one run of `scripts/benchmark_summary.py`, kept so later runs can be compared with earlier ones. The table shows the latest comparison.
 
-All runs used the same machine (an Apple Silicon Mac), Python 3.15.0 and a release build (`uv run maturin develop --release`). Runs up to `a743f2c` used Django 5.2.17, and the December runs used 5.2.20 unless they say otherwise. Times are µs per call, best of 7. They are synthetic template timings, not HTTP request timings; see [What to expect](../what-to-expect.md) for how to read them.
+The 2026.12.3 run used a different setup, described in [its own section](#2026123). All earlier runs used the same machine (an Apple Silicon Mac), Python 3.15.0 and a release build (`uv run maturin develop --release`). Runs up to `a743f2c` used Django 5.2.17, and the December runs used 5.2.20 unless they say otherwise. Times are µs per call, best of 7. They are synthetic template timings, not HTTP request timings; see [What to expect](../what-to-expect.md) for how to read them.
 
 ## Runs
 
@@ -15,6 +15,7 @@ All runs used the same machine (an Apple Silicon Mac), Python 3.15.0 and a relea
 | 2026.11.6 release | `f156c07` (2026-11-24) | 2026-12-04 | [2026.11.6.json](2026.11.6.json) |
 | 2026.12.1 release | `5dffbdf` (2026-12-04) | 2026-12-04 | [2026.12.1.json](2026.12.1.json) |
 | `main` after #474 | `fb43ee7` (2026-12-04) | 2026-12-04 | [2026-12-04-fb43ee7.json](2026-12-04-fb43ee7.json) |
+| 2026.12.3 release | `8139186` | 2026-12-29 | [2026.12.3.json](2026.12.3.json) |
 
 The four November runs used the `benchmark_summary.py` of their day, with the same scenarios. The three December runs used the script from 2026-12-04, which adds five scenarios; they are compared in [their own section](#december-2026). Django's own timings differ by up to 8% from run to run, so treat a Rusty difference of that size as noise. The table shows Django's from the latest run.
 
@@ -125,6 +126,49 @@ The runs above all used Django 5.2. This one used Django 6.1.4 on the branch for
 | mixed template | 1,998.0 | 271.6 | 7.36× |
 
 The results are close to the Django 5.2 run, with one exception. Compiling the mixed template, whose custom tag isn't marked as an isolated compiler, takes about twice as long as on 5.2, so Django is more than twice as fast there (#455).
+
+## 2026.12.3
+
+The published PyPI wheel on Python 3.14.8 and Django 6.1.4, on an Apple M2 Pro, measured 2026-12-29 with the default 50 calls and 7 repeats. The setup differs from the earlier runs, so don't read small differences from them as changes in Rusty. A second run gave speedups within about 6% of these.
+
+| Scenario | Django | Rusty | Rusty vs Django |
+|---|---:|---:|---:|
+| **Warm, cached loader** | | | |
+| tiny template | 5.0 | 0.8 | 6.12× |
+| table with filters | 5,602.5 | 345.4 | 16.22× |
+| inheritance and includes | 186.8 | 18.6 | 10.03× |
+| model-style objects | 1,611.4 | 133.5 | 12.07× |
+| tiny template, 30 context keys | 5.0 | 0.8 | 6.14× |
+| tiny template, 100 context keys | 5.0 | 0.8 | 6.27× |
+| tiny template, 500 context keys | 5.0 | 0.8 | 6.5× |
+| urlize on email addresses | 2,714.4 | 143.3 | 18.94× |
+| custom simple_tag per row | 325.5 | 45.9 | 7.09× |
+| custom filter per row | 339.0 | 45.5 | 7.44× |
+| skipped custom node | 6.4 | 0.7 | 8.71× |
+| mixed loop with include | 1,201.8 | 90.7 | 13.25× |
+| mixed assignments | 165.7 | 48.1 | 3.44× |
+| mixed template | 1,995.7 | 194.7 | 10.25× |
+| filters on blank values and objects | 3,774.4 | 290.2 | 13.01× |
+| filters on a lazy iterable | 317.4 | 28.3 | 11.22× |
+| HTML truncation | 8,611.1 | 596.2 | 14.44× |
+| mixed template with built-in tags | 1,604.3 | 226.6 | 7.08× |
+| isolated custom tag | 1,282.2 | 124.6 | 10.29× |
+| **Load and render, no cached loader** | | | |
+| table with filters | 5,553.8 | 351.7 | 15.79× |
+| inheritance and includes | 405.6 | 78.0 | 5.2× |
+| mixed template | 1,990.0 | 225.8 | 8.81× |
+| **Compile only, no cached loader** | | | |
+| tiny template | 9.5 | 0.9 | 10.88× |
+| table with filters | 113.1 | 5.0 | 22.6× |
+| inheritance and includes | 52.1 | 3.2 | 16.31× |
+| mixed template | 49.1 | 27.0 | 1.82× |
+| **Warm, debug=True** | | | |
+| table with filters | 5,358.4 | 328.2 | 16.33× |
+| mixed template | 1,891.4 | 179.9 | 10.52× |
+
+Rusty is faster in every scenario, including compiling the mixed template. These scenarios don't cover long non-ASCII text, which 2026.12.3 renders slower than Django ([#537](https://github.com/jefftriplett/django-rusty-templates-agentic/pull/537)).
+
+The [realistic page](../realistic-page/2026.12.3.json) from `scripts/benchmark_realistic_page.py`, on the same setup, took 2,544 µs with Django and 223 µs with Rusty (11.4×).
 
 ## Adding a run
 

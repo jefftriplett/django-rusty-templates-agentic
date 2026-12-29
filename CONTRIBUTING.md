@@ -46,6 +46,18 @@ After merging a PR, update `CHANGELOG.md` under **Unreleased** with a short, hum
 
 Before building release wheels or publishing, move the Unreleased changes into a section for the new version and include that update in the release PR. Check that every user-visible change since the previous release is covered, merge the release PR, then tag and publish with `just release`.
 
+Releases use calendar versioning: `YYYY.MM.INCR`, with the increment starting at `1` each month.
+
+To release, run `just release-prepare` from a clean `main` checkout. It uses
+[bumpver](https://github.com/mbarkhau/bumpver) to pick the next version, updates
+`bumpver.toml`, `Cargo.toml`, `Cargo.lock`, and the version notice in the README, commits the
+bump on a release branch, pushes it, and opens a PR. Extra arguments go to
+`bumpver update`; for example, `just release-prepare --set-version 2026.11.1`.
+Once the PR passes checks and is merged, switch to `main` and run `just release`.
+This pulls the merged version and pushes an annotated tag, triggering the wheel
+builds and PyPI publishing in GitHub Actions. Check the **Build wheels** workflow
+for completion.
+
 ## Running tests
 
 ### Python tests with pytest

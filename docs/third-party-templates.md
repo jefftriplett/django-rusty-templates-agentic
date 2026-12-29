@@ -52,4 +52,4 @@ covered the crispy filter and tag on a form with text, checkbox and radio
 fields, widget-tweaks’ `render_field`, an allauth button and a Wagtail
 `fragment` containing escaped text. All five matched after the
 [fragment escaping fix](https://github.com/jefftriplett/django-rusty-templates-agentic/issues/511).
-See [custom tag compilers](../README.md#custom-tag-compilers) for the current API.
+See [custom tag compilers](custom-tags.md) for the current API.

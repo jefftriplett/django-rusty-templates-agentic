@@ -1,0 +1,52 @@
+{
+  "python": "3.14.8",
+  "platform": "macOS-26.4-arm64-arm-64bit-Mach-O",
+  "django": "6.1.4",
+  "rusty_version": "2026.12.3",
+  "number": 20,
+  "repeat": 5,
+  "measurement": "paired-shuffled-v2",
+  "isolation": "fresh-process-per-case-v2",
+  "gc_during_timing": "enabled",
+  "minimum_duration": 0.01,
+  "microseconds": {
+    "request/django": 2544.2604499403387,
+    "request/rusty": 222.69628890272642,
+    "no_request/django": 2555.7603999914136,
+    "no_request/rusty": 205.8046873874749
+  },
+  "paired_ratios": {
+    "request": 0.08802201425329137,
+    "no_request": 0.08078877737492066
+  },
+  "fixture_sha256": "2a7230f6678d548706975470bf48eb518fbef63f09bf403182d5564e69b12a87",
+  "process_repeats": 3,
+  "memory_renders": 200,
+  "memory": {
+    "case": "request",
+    "render_growth_bytes": {
+      "django": [
+        3664,
+        682,
+        -18,
+        332
+      ],
+      "rusty": [
+        4096,
+        1963,
+        385,
+        911
+      ]
+    },
+    "discarded_engines": {
+      "django": {
+        "retained_bytes_per_engine": 1117.4,
+        "surviving_gc_objects": 0
+      },
+      "rusty": {
+        "retained_bytes_per_engine": 1166.75,
+        "surviving_gc_objects": 0
+      }
+    }
+  }
+}

@@ -1,5 +1,7 @@
 # What to expect
 
+> The timings on this page predate 2026.12.3. For current ones, see the [2026.12.3 run](summary/README.md#2026123).
+
 How much faster Rusty renders depends on what your templates do. Templates made of loops, variables, built-in filters, inheritance and includes run in Rust and are several times faster than Django. Work that stays in Python runs at Python speed: your own tags and filters, model methods, and some inputs that are handed to Django. Rusty also has costs Django doesn't, so a few cases are slower.
 
 Except for the separate mixed-template measurements below, these numbers come from `scripts/benchmark_summary.py` and `scripts/benchmark_realistic_page.py`. They were measured on an Apple Silicon Mac with Python 3.15, Django 5.2.17 and a release build. Times are per render, best of 7 runs, and both engines produce the same output in every case. They are synthetic template timings, not HTTP request timings. Your own numbers will differ, so measure your own pages (see [Measuring your own project](#measuring-your-own-project)).
@@ -57,11 +59,11 @@ separate check with eight runs per build, both changed by less than 1%.
 
 Compiling the mixed template with the custom node and filters took 27.4 µs
 in Rusty and 49.2 µs in Django. A compiler that explicitly requires the full
-Django parser takes a different path. See [custom tag compilers](../../README.md#custom-tag-compilers).
+Django parser takes a different path. See [custom tag compilers](../custom-tags.md).
 
 ## Where Python still does the work
 
-- **Inputs handed to Django.** A few filters hand unusual input to Django, which then runs at Django's speed. For example, `urlize` leaves non-ASCII words to Django's `urlizer`, and on Django 6.0+ also `www.` links while `URLIZE_ASSUME_HTTPS` is off. The README lists these fallbacks under "What is ported".
+- **Inputs handed to Django.** A few filters hand unusual input to Django, which then runs at Django's speed. For example, `urlize` leaves non-ASCII words to Django's `urlizer`, and on Django 6.0+ also `www.` links while `URLIZE_ASSUME_HTTPS` is off. [Compatibility](../compatibility.md#what-is-ported) lists these fallbacks.
 - **Python callbacks.** Custom tags and filters run in Python. Each call goes from Rust into Python and back, so the callback's own work isn't any faster.
 
 ## What to expect in production
@@ -80,7 +82,7 @@ Pages that do little else besides rendering gain the most: large lists, tables, 
 Things that affect what you will see:
 
 - **Keep the cached loader.** Both backends wrap their loaders in it unless you set `loaders` yourself. Without it, every render reads and compiles the template, though Rusty compiles native templates much faster.
-- **Check which templates are native.** `engine.explain_template(source)` reports `native`, `hybrid` or `unsupported` and the first blocker; see [Inspecting templates](../../README.md#inspecting-templates). Measure compilation and rendering separately for hybrid templates.
+- **Check which templates are native.** `engine.explain_template(source)` reports `native`, `hybrid` or `unsupported` and the first blocker; see [Inspecting templates](../fallbacks.md#inspecting-templates). Measure compilation and rendering separately for hybrid templates.
 - **Hot custom tags and filters stay in Python.** If profiling shows one custom filter or tag dominating, moving its work into the view, or using a built-in, gains more than the engine can.
 - **Database queries triggered from templates** take the same time with either engine, for example a lazy queryset first evaluated in `{% for %}`.
 - **Memory.** In `benchmark_realistic_page.py`, after the first window, Rusty's traced Python memory grew 1.5–4 KB per window, about the same with 200 or 1,000 renders per window. So it isn't growing with each render. Django's grew under 1 KB. A discarded Rusty engine retains less Python memory than Django's (about 1,000 vs 1,400 bytes). `tracemalloc` doesn't see Rust's own allocations, so `benchmark_process_memory.py` measures the whole process: memory levelled off in all ten scenarios, and a compiled 1.8 KB template kept about 18 KB in Rusty and 73 KB in Django.
