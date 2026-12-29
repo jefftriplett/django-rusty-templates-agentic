@@ -2,6 +2,9 @@
 
 [![PyPI](https://img.shields.io/pypi/v/django-rusty-templates-agentic)](https://pypi.org/project/django-rusty-templates-agentic/)
 
+> [!TIP]
+> **This project exists because of [Lily Foote](https://github.com/LilyFirefly).** Lily created the original [Django Rusty Templates](https://github.com/LilyFirefly/django-rusty-templates), and this is a fork of that work. Thank you, Lily! Please report problems with this fork [here](https://github.com/jefftriplett/django-rusty-templates-agentic/issues), not to the original project.
+
 **Django's template language, rendered in Rust.** Change one setting and keep your templates. In our benchmarks, warm renders are 3–19× faster than Django's, with identical output.
 
 | Warm render | Django | Rusty | Speedup |
